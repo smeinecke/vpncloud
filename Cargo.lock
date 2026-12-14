@@ -955,9 +955,9 @@ dependencies = [
 
 [[package]]
 name = "privdrop"
-version = "0.5.7"
+version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "454e2cdcd17f5b868a2f600b14660c1af558b85b69540b15ddc6b0a890d5b7f0"
+checksum = "2586809afcbf4dae6f8f4056e45f12f87d8d0470c6c2f66575678abc709a803a"
 dependencies = [
  "libc",
  "nix 0.30.1",
