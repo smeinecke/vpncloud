@@ -21,10 +21,10 @@ pub fn mapped_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
-pub fn get_ip() -> IpAddr {
-    let s = UdpSocket::bind("0.0.0.0:0").unwrap();
-    s.connect("8.8.8.8:0").unwrap();
-    s.local_addr().unwrap().ip()
+pub fn get_ip() -> io::Result<IpAddr> {
+    let s = UdpSocket::bind("0.0.0.0:0")?;
+    s.connect("8.8.8.8:0")?;
+    Ok(s.local_addr()?.ip())
 }
 
 pub trait Socket: AsRawFd + Sized {
@@ -68,12 +68,14 @@ impl Socket for UdpSocket {
 
     fn address(&self) -> Result<SocketAddr, io::Error> {
         let mut addr = self.local_addr()?;
-        addr.set_ip(get_ip());
+        if addr.ip().is_unspecified() {
+            addr.set_ip(get_ip()?);
+        }
         Ok(addr)
     }
 
     fn create_port_forwarding(&self) -> Option<PortForwarding> {
-        PortForwarding::new(self.address().unwrap().port())
+        PortForwarding::new(self.address().ok()?.port())
     }
 }
 
@@ -142,8 +144,10 @@ impl Socket for MockSocket {
     fn receive(&mut self, buffer: &mut MsgBuffer) -> Result<SocketAddr, io::Error> {
         if let Some((addr, data)) = self.inbound.pop_front() {
             buffer.clear();
-            buffer.set_length(data.len());
-            buffer.message_mut().copy_from_slice(&data);
+            // Truncate like a real kernel socket instead of exceeding the buffer
+            let size = data.len().min(buffer.buffer().len());
+            buffer.set_length(size);
+            buffer.message_mut().copy_from_slice(&data[..size]);
             Ok(addr)
         } else {
             Err(io::Error::new(ErrorKind::Other, "nothing in queue"))
