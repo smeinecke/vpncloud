@@ -94,6 +94,7 @@ pub struct GenericCloud<D: Device, P: Protocol, S: Socket, TS: TimeSource> {
     port_forwarding: Option<PortForwarding>,
     traffic: TrafficStats,
     beacon_serializer: BeaconSerializer<TS>,
+    broadcast_scratch: MsgBuffer,
     _dummy_p: PhantomData<P>,
     _dummy_ts: PhantomData<TS>,
 }
@@ -158,6 +159,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             port_forwarding,
             traffic: TrafficStats::default(),
             beacon_serializer: BeaconSerializer::new(beacon_key),
+            broadcast_scratch: MsgBuffer::new(100),
             crypto,
             config: config.clone(),
             _dummy_p: PhantomData,
@@ -179,15 +181,17 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
     #[inline]
     fn broadcast_msg(&mut self, type_: u8, msg: &mut MsgBuffer) -> Result<(), Error> {
         debug!("Broadcasting message type {}, {:?} bytes to {} peers", type_, msg.len(), self.peers.len());
-        let mut msg_data = MsgBuffer::new(100);
         for (addr, peer) in &mut self.peers {
             let addr = *addr;
+            // Reuse the scratch buffer across broadcasts instead of allocating
+            // a fresh zeroed 64k buffer for every broadcast message
+            let msg_data = &mut self.broadcast_scratch;
             msg_data.set_start(msg.get_start());
             msg_data.set_length(msg.len());
             msg_data.message_mut().clone_from_slice(msg.message());
             // A single failing peer must not abort the broadcast for all
             // other peers, so errors are only logged here
-            if let Err(err) = peer.crypto.send_message(type_, &mut msg_data) {
+            if let Err(err) = peer.crypto.send_message(type_, msg_data) {
                 error!("Failed to encrypt broadcast for {}: {}", addr_nice(addr), err);
                 continue;
             }
