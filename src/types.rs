@@ -273,7 +273,9 @@ mod tests {
             for b in addr.data[..len as usize].iter_mut() {
                 *b = next() as u8;
             }
-            let prefix_len = (next() % u64::from(len) * 8 + 1) as u8;
+            // Note: without the parentheses this would only produce few
+            // distinct prefix lengths due to operator precedence
+            let prefix_len = (next() % (u64::from(len) * 8 + 1)) as u8;
             let range = Range { base, prefix_len };
             // Reference: first prefix_len bits must be identical
             let expected = (0..prefix_len).all(|bit| {
