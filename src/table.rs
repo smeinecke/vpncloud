@@ -54,9 +54,6 @@ impl<TS: TimeSource> ClaimTable<TS> {
                 if let Some(pos) = pos {
                     entry.timeout = TS::now() + self.claim_timeout as Time;
                     claims.swap_remove(pos);
-                    if claims.is_empty() {
-                        break;
-                    }
                 } else {
                     entry.timeout = 0;
                     removed_claim = true;
@@ -139,7 +136,7 @@ impl<TS: TimeSource> ClaimTable<TS> {
                 "    - \"{}\": {{ peer: \"{}\", timeout: {} }}",
                 entry.claim,
                 addr_nice(entry.peer),
-                entry.timeout - now
+                (entry.timeout - now).max(0)
             )?;
         }
         writeln!(out, "  cache:")?;
@@ -149,7 +146,7 @@ impl<TS: TimeSource> ClaimTable<TS> {
                 "    - \"{}\": {{ peer: \"{}\", timeout: {} }}",
                 addr,
                 addr_nice(entry.peer),
-                entry.timeout - now
+                (entry.timeout - now).max(0)
             )?;
         }
         Ok(())
@@ -230,6 +227,23 @@ mod tests {
         table.set_claims(peer, smallvec::smallvec![]);
         assert_eq!(0, table.claim_len());
         assert_eq!(None, table.lookup(dst));
+    }
+
+    #[test]
+    fn narrowing_multiple_claims_expires_all_removed() {
+        // A peer narrowing its claim set must lose all removed claims,
+        // regardless of their position relative to surviving claims.
+        // Insertion order matters: the surviving claim must be checked
+        // before the removed one to exercise the early-exit path.
+        MockTimeSource::set_time(1000);
+        let peer = addr("1.1.1.1:1");
+        let mut table = ClaimTable::<MockTimeSource>::new(300, 300);
+        table.set_claims(peer, smallvec::smallvec![range("10.1.0.0/16"), range("10.2.0.0/16")]);
+        assert_eq!(2, table.claim_len());
+        table.set_claims(peer, smallvec::smallvec![range("10.1.0.0/16")]);
+        assert_eq!(1, table.claim_len());
+        assert_eq!(None, table.lookup(Address::from_str("10.2.3.4").unwrap()));
+        assert_eq!(Some(peer), table.lookup(Address::from_str("10.1.3.4").unwrap()));
     }
 
     #[test]
