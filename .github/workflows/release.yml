@@ -100,7 +100,7 @@ jobs:
             if [ -n "$q" ]; then QEMU_LD_PREFIX="$2" "$q" "$3" --version
             else QEMU_LD_PREFIX="$2" "$3" --version; fi
           }
-          extract() { dpkg -x "deb/vpncloud_*_$1.deb" /tmp/deb-$1; }
+          extract() { dpkg -x deb/vpncloud_*_"$1".deb /tmp/deb-$1; }
           extract amd64 && run x86_64 "" /tmp/deb-amd64/usr/bin/vpncloud
           extract i386 && run i386 /usr/i686-linux-gnu /tmp/deb-i386/usr/bin/vpncloud
           extract armel && run arm /usr/arm-linux-gnueabi /tmp/deb-armel/usr/bin/vpncloud
