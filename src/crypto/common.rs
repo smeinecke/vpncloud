@@ -362,7 +362,7 @@ impl<P: Payload> PeerCrypto<P> {
         if buffer.is_empty() {
             return Err(Error::InvalidCryptoState("No message in buffer"));
         }
-        if is_init_message(buffer.buffer()) {
+        if is_init_message(buffer.message()) {
             // COLD PATH
             debug!("Received init message");
             buffer.take_prefix();
@@ -378,7 +378,7 @@ impl<P: Payload> PeerCrypto<P> {
             if msg_type == MESSAGE_TYPE_ROTATION {
                 // COLD PATH
                 debug!("Received rotation message");
-                self.handle_rotate_message(buffer.buffer())?;
+                self.handle_rotate_message(buffer.message())?;
                 buffer.clear();
                 Ok(MessageResult::None)
             } else {
@@ -432,7 +432,10 @@ impl<P: Payload> PeerCrypto<P> {
 
 pub fn is_init_message(msg: &[u8]) -> bool {
     // HOT PATH
-    !msg.is_empty() && msg[0] == INIT_MESSAGE_FIRST_BYTE
+    // Init messages always consist of the 0xff prefix and at least one payload
+    // byte (stage), so they are at least 2 bytes long. A lone 0xff byte is a
+    // close message in unencrypted mode and must not be treated as init.
+    msg.len() >= 2 && msg[0] == INIT_MESSAGE_FIRST_BYTE
 }
 
 #[cfg(test)]
@@ -505,5 +508,57 @@ mod tests {
                 other => assert_eq!(other, MessageResult::None),
             }
         }
+    }
+
+    #[test]
+    fn init_message_detection() {
+        // Init messages are at least 2 bytes long (0xff prefix plus payload)
+        assert!(!is_init_message(&[]));
+        assert!(!is_init_message(&[0xff]));
+        assert!(is_init_message(&[0xff, 0x00]));
+        assert!(is_init_message(&[0xff, 0x01, 0x02]));
+        assert!(!is_init_message(&[0x01, 0xff]));
+    }
+
+    #[test]
+    fn plain_close_not_init() {
+        // In unencrypted mode a close message is a lone 0xff byte on the
+        // wire. It must be handled as a close message, not as an init
+        // message (both share the 0xff first byte).
+        let config = Config {
+            password: Some("test".to_string()),
+            algorithms: vec!["plain".to_string()],
+            ..Default::default()
+        };
+        let mut node1 = create_node(&config);
+        let mut node2 = create_node(&config);
+        let mut msg = MsgBuffer::new(16);
+
+        node1.initialize(&mut msg).unwrap();
+        let mut node1_initialized = false;
+        let mut node2_initialized = false;
+        for _ in 0..10 {
+            if msg.is_empty() {
+                break;
+            }
+            match node2.handle_message(&mut msg).unwrap() {
+                MessageResult::Initialized(_) | MessageResult::InitializedWithReply(_) => node2_initialized = true,
+                _ => (),
+            }
+            if msg.is_empty() {
+                break;
+            }
+            match node1.handle_message(&mut msg).unwrap() {
+                MessageResult::Initialized(_) | MessageResult::InitializedWithReply(_) => node1_initialized = true,
+                _ => (),
+            }
+        }
+        assert!(node1_initialized && node2_initialized);
+        assert_eq!(node1.algorithm_name(), "PLAIN");
+
+        let mut close = MsgBuffer::new(16);
+        node1.send_message(crate::messages::MESSAGE_TYPE_CLOSE, &mut close).unwrap();
+        assert_eq!(close.message(), &[0xff]);
+        assert_eq!(node2.handle_message(&mut close).unwrap(), MessageResult::Message(crate::messages::MESSAGE_TYPE_CLOSE));
     }
 }

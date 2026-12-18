@@ -34,6 +34,29 @@ fn direct_connect_unencrypted() {
 }
 
 #[test]
+fn close_message_unencrypted() {
+    // In unencrypted mode a close message is a lone 0xff byte on the wire.
+    // It must remove the peer, not be treated as an init message (both
+    // share the 0xff first byte).
+    let config = Config {
+        crypto: CryptoConfig { algorithms: vec!["plain".to_string()], ..CryptoConfig::default() },
+        ..Config::default()
+    };
+    let mut sim = TapSimulator::new();
+    let node1 = sim.add_node(false, &config);
+    let node2 = sim.add_node(false, &config);
+
+    sim.connect(node1, node2);
+    sim.simulate_all_messages();
+    assert!(sim.is_connected(node1, node2));
+    assert!(sim.is_connected(node2, node1));
+
+    sim.inject_message(node1, node2, vec![0xff]);
+    sim.simulate_all_messages();
+    assert!(!sim.is_connected(node2, node1));
+}
+
+#[test]
 fn cross_connect() {
     let config = Config::default();
     let mut sim = TapSimulator::new();
