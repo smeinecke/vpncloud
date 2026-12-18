@@ -1,0 +1,24 @@
+Description: smeinecke/vpncloud
+Codename: buster
+Architectures: amd64 i386 armel armhf arm64
+Components: main
+SignWith: 1DA3AF6A79F7257A56D20FC65F11245D27E90E29
+
+Description: smeinecke/vpncloud
+Codename: bullseye
+Architectures: amd64 i386 armel armhf arm64
+Components: main
+SignWith: 1DA3AF6A79F7257A56D20FC65F11245D27E90E29
+
+Description: smeinecke/vpncloud
+Codename: bookworm
+Architectures: amd64 i386 armel armhf arm64
+Components: main
+SignWith: 1DA3AF6A79F7257A56D20FC65F11245D27E90E29
+
+Description: smeinecke/vpncloud
+Codename: trixie
+Architectures: amd64 i386 armel armhf arm64
+Components: main
+SignWith: 1DA3AF6A79F7257A56D20FC65F11245D27E90E29
+
