@@ -22,8 +22,10 @@ static TUNSETIFF: libc::c_ulong = 1074025674;
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct IfReqDataAddr {
-    af: libc::c_int,
-    addr: Ipv4Addr
+    family: libc::sa_family_t,
+    port: libc::in_port_t,
+    addr: Ipv4Addr,
+    _dummy: [u8; 8]
 }
 
 #[repr(C)]
@@ -41,11 +43,13 @@ struct IfReq {
 }
 
 impl IfReq {
-    fn new(name: &str) -> Self {
-        assert!(name.len() < libc::IF_NAMESIZE);
+    fn new(name: &str) -> io::Result<Self> {
+        if name.len() >= libc::IF_NAMESIZE {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Interface name too long"));
+        }
         let mut ifr_name = [0; libc::IF_NAMESIZE];
         ifr_name[..name.len()].clone_from_slice(name.as_bytes());
-        Self { ifr_name, data: IfReqData { _dummy: [0; 24] } }
+        Ok(Self { ifr_name, data: IfReqData { _dummy: [0; 24] } })
     }
 }
 
@@ -137,9 +141,7 @@ impl TunTapDevice {
     /// - The special device file `/dev/net/tun` does not exist or is not accessible by the current user.
     /// - The interface name is invalid or already in use.
     /// - The current user does not have enough permissions to create tun/tap devices (this requires root permissions).
-    ///
-    /// # Panics
-    /// This method panics if the interface name is longer than 31 bytes.
+    /// - The interface name is too long.
     #[allow(clippy::useless_conversion)]
     pub fn new(ifname: &str, type_: Type, path: Option<&str>) -> io::Result<Self> {
         let path = path.unwrap_or_else(|| Self::default_path(type_));
@@ -148,7 +150,7 @@ impl TunTapDevice {
             Type::Tun => libc::IFF_TUN | libc::IFF_NO_PI,
             Type::Tap => libc::IFF_TAP | libc::IFF_NO_PI,
         };
-        let mut ifreq = IfReq::new(ifname);
+        let mut ifreq = IfReq::new(ifname)?;
         ifreq.data.flags = flags as libc::c_short;
         let res = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF.try_into().unwrap(), &mut ifreq) };
         match res {
@@ -188,6 +190,10 @@ impl TunTapDevice {
     fn correct_data_after_read(&mut self, buffer: &mut MsgBuffer) {
         if self.type_ == Type::Tun {
             // BSD-based systems add a 4-byte header containing the Ethertype for TUN
+            if buffer.len() < 4 {
+                buffer.clear();
+                return;
+            }
             buffer.set_start(buffer.get_start() + 4);
         } else {
         }
@@ -210,13 +216,21 @@ impl TunTapDevice {
     fn correct_data_before_write(&mut self, buffer: &mut MsgBuffer) {
         if self.type_ == Type::Tun {
             // BSD-based systems add a 4-byte header containing the Ethertype for TUN
-            buffer.set_start(buffer.get_start() - 4);
-            match buffer.message()[4] >> 4 {
+            let header = match buffer.message().first().map(|b| b >> 4) {
                 // IP version
-                4 => buffer.message_mut()[0..4].copy_from_slice(&[0x00, 0x00, 0x08, 0x00]),
-                6 => buffer.message_mut()[0..4].copy_from_slice(&[0x00, 0x00, 0x86, 0xdd]),
-                _ => unreachable!(),
+                Some(4) => [0x00, 0x00, 0x08, 0x00],
+                Some(6) => [0x00, 0x00, 0x86, 0xdd],
+                _ => {
+                    buffer.clear();
+                    return;
+                }
+            };
+            if buffer.get_start() < 4 {
+                buffer.clear();
+                return;
             }
+            buffer.set_start(buffer.get_start() - 4);
+            buffer.message_mut()[0..4].copy_from_slice(&header);
         }
     }
 
@@ -236,7 +250,7 @@ impl TunTapDevice {
             Some(value) => value,
             None => {
                 let default_device = get_default_device()?;
-                get_device_mtu(&default_device)? - self.get_overhead()
+                get_device_mtu(&default_device)?.saturating_sub(self.get_overhead())
             }
         };
         info!("Setting MTU {} on device {}", value, self.ifname);
@@ -372,7 +386,7 @@ impl AsRawFd for MockDevice {
 #[allow(clippy::useless_conversion)]
 fn set_device_mtu(ifname: &str, mtu: usize) -> io::Result<()> {
     let sock = UdpSocket::bind("0.0.0.0:0")?;
-    let mut ifreq = IfReq::new(ifname);
+    let mut ifreq = IfReq::new(ifname)?;
     ifreq.data.value = mtu as libc::c_int;
     let res = unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCSIFMTU.try_into().unwrap(), &mut ifreq) };
     match res {
@@ -384,7 +398,7 @@ fn set_device_mtu(ifname: &str, mtu: usize) -> io::Result<()> {
 #[allow(clippy::useless_conversion)]
 fn get_device_mtu(ifname: &str) -> io::Result<usize> {
     let sock = UdpSocket::bind("0.0.0.0:0")?;
-    let mut ifreq = IfReq::new(ifname);
+    let mut ifreq = IfReq::new(ifname)?;
     let res = unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCGIFMTU.try_into().unwrap(), &mut ifreq) };
     match res {
         0 => Ok(unsafe { ifreq.data.value as usize }),
@@ -395,12 +409,12 @@ fn get_device_mtu(ifname: &str) -> io::Result<usize> {
 #[allow(clippy::useless_conversion)]
 fn get_device_addr(ifname: &str) -> io::Result<Ipv4Addr> {
     let sock = UdpSocket::bind("0.0.0.0:0")?;
-    let mut ifreq = IfReq::new(ifname);
+    let mut ifreq = IfReq::new(ifname)?;
     let res = unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCGIFADDR.try_into().unwrap(), &mut ifreq) };
     match res {
         0 => {
-            let af = unsafe { ifreq.data.addr.af };
-            if af as libc::c_int != libc::AF_INET {
+            let family = unsafe { ifreq.data.addr.family };
+            if family != libc::AF_INET as libc::sa_family_t {
                 return Err(io::Error::new(io::ErrorKind::AddrNotAvailable, "Invalid address family".to_owned()));
             }
             let ip = unsafe { ifreq.data.addr.addr };
@@ -413,8 +427,9 @@ fn get_device_addr(ifname: &str) -> io::Result<Ipv4Addr> {
 #[allow(clippy::useless_conversion)]
 fn set_device_addr(ifname: &str, addr: Ipv4Addr) -> io::Result<()> {
     let sock = UdpSocket::bind("0.0.0.0:0")?;
-    let mut ifreq = IfReq::new(ifname);
-    ifreq.data.addr.af = libc::AF_INET as libc::c_int;
+    let mut ifreq = IfReq::new(ifname)?;
+    ifreq.data.addr.family = libc::AF_INET as libc::sa_family_t;
+    ifreq.data.addr.port = 0;
     ifreq.data.addr.addr = addr;
     let res = unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCSIFADDR.try_into().unwrap(), &mut ifreq) };
     match res {
@@ -427,12 +442,12 @@ fn set_device_addr(ifname: &str, addr: Ipv4Addr) -> io::Result<()> {
 #[allow(clippy::useless_conversion)]
 fn get_device_netmask(ifname: &str) -> io::Result<Ipv4Addr> {
     let sock = UdpSocket::bind("0.0.0.0:0")?;
-    let mut ifreq = IfReq::new(ifname);
+    let mut ifreq = IfReq::new(ifname)?;
     let res = unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCGIFNETMASK.try_into().unwrap(), &mut ifreq) };
     match res {
         0 => {
-            let af = unsafe { ifreq.data.addr.af };
-            if af as libc::c_int != libc::AF_INET {
+            let family = unsafe { ifreq.data.addr.family };
+            if family != libc::AF_INET as libc::sa_family_t {
                 return Err(io::Error::new(io::ErrorKind::AddrNotAvailable, "Invalid address family".to_owned()));
             }
             let ip = unsafe { ifreq.data.addr.addr };
@@ -445,8 +460,9 @@ fn get_device_netmask(ifname: &str) -> io::Result<Ipv4Addr> {
 #[allow(clippy::useless_conversion)]
 fn set_device_netmask(ifname: &str, addr: Ipv4Addr) -> io::Result<()> {
     let sock = UdpSocket::bind("0.0.0.0:0")?;
-    let mut ifreq = IfReq::new(ifname);
-    ifreq.data.addr.af = libc::AF_INET as libc::c_int;
+    let mut ifreq = IfReq::new(ifname)?;
+    ifreq.data.addr.family = libc::AF_INET as libc::sa_family_t;
+    ifreq.data.addr.port = 0;
     ifreq.data.addr.addr = addr;
     let res = unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCSIFNETMASK.try_into().unwrap(), &mut ifreq) };
     match res {
@@ -458,14 +474,14 @@ fn set_device_netmask(ifname: &str, addr: Ipv4Addr) -> io::Result<()> {
 #[allow(clippy::useless_conversion)]
 fn set_device_enabled(ifname: &str, up: bool) -> io::Result<()> {
     let sock = UdpSocket::bind("0.0.0.0:0")?;
-    let mut ifreq = IfReq::new(ifname);
+    let mut ifreq = IfReq::new(ifname)?;
     if unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCGIFFLAGS.try_into().unwrap(), &mut ifreq) } != 0 {
         return Err(IoError::last_os_error());
     }
     if up {
-        unsafe { ifreq.data.value |= libc::IFF_UP | libc::IFF_RUNNING }
+        unsafe { ifreq.data.flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short }
     } else {
-        unsafe { ifreq.data.value &= !libc::IFF_UP }
+        unsafe { ifreq.data.flags &= !(libc::IFF_UP as libc::c_short) }
     }
     let res = unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCSIFFLAGS.try_into().unwrap(), &mut ifreq) };
     match res {
@@ -480,6 +496,9 @@ fn get_default_device() -> io::Result<String> {
     for line in fd.lines() {
         let line = line?;
         let parts = line.split('\t').collect::<Vec<_>>();
+        if parts.len() < 3 {
+            continue;
+        }
         if parts[1] == "00000000" {
             best = Some(parts[0].to_string());
             break;
