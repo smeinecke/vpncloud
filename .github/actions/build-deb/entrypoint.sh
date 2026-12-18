@@ -2,6 +2,9 @@
 
 set -e
 
+# GH docker actions set HOME=/github/home while running as root
+export HOME=/root
+
 TOOLCHAIN=$(grep -e '^toolchain =' Cargo.toml | sed -e 's/toolchain = "\(.*\)"/\1/')
 
 VERSION=$(grep -e '^version =' Cargo.toml | sed -e 's/version = "\(.*\)"/\1/')
@@ -36,6 +39,7 @@ export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
 mkdir -p dist
 
 # The deb and rpm assets reference the gzipped man page
+mkdir -p target
 asciidoctor -b manpage -o target/vpncloud.1 vpncloud.adoc
 gzip -9 -f target/vpncloud.1
 

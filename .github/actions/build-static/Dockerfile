@@ -19,6 +19,8 @@ RUN printf 'deb http://archive.debian.org/debian buster main\ndeb http://archive
     libc6-dev-armel-cross \
     libc6-dev-i386-cross \
     musl-tools \
+    asciidoctor \
+    gzip \
  && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 ADD entrypoint.sh /entrypoint.sh

@@ -2,6 +2,9 @@
 
 set -e
 
+# GH docker actions set HOME=/github/home while running as root
+export HOME=/root
+
 TOOLCHAIN=$(grep -e '^toolchain =' Cargo.toml | sed -e 's/toolchain = "\(.*\)"/\1/')
 UPX_VERSION=$(grep -e '^upx_version =' Cargo.toml | sed -e 's/upx_version = "\(.*\)"/\1/')
 
@@ -40,6 +43,11 @@ export AR_aarch64_unknown_linux_musl=aarch64-linux-gnu-ar
 curl https://github.com/upx/upx/releases/download/v${UPX_VERSION}/upx-${UPX_VERSION}-amd64_linux.tar.xz -Lf | tar -xJ --strip-components=1 -C /usr/bin
 
 mkdir -p dist
+
+# The installer feature embeds the man page into the binary
+mkdir -p target
+asciidoctor -b manpage -o target/vpncloud.1 vpncloud.adoc
+gzip -9 -f target/vpncloud.1
 
 build_static() {
   ARCH=$1
