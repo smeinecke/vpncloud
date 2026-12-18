@@ -11,7 +11,7 @@ use smallvec::SmallVec;
 use std::{
     fmt,
     hash::{Hash, Hasher},
-    io::{Read, Write},
+    io::{self, Read, Write},
     net::{Ipv4Addr, Ipv6Addr},
     str::FromStr,
 };
@@ -44,9 +44,9 @@ impl Address {
     }
 
     #[inline]
-    pub fn write_to<W: Write>(&self, mut w: W) {
-        w.write_u8(self.len).expect("Buffer too small");
-        w.write_all(&self.data[..self.len as usize]).expect("Buffer too small");
+    pub fn write_to<W: Write>(&self, mut w: W) -> io::Result<()> {
+        w.write_u8(self.len)?;
+        w.write_all(&self.data[..self.len as usize])
     }
 
     pub fn from_ipv4(ip: Ipv4Addr) -> Self {
@@ -154,13 +154,16 @@ impl Range {
     pub fn read_from<R: Read>(mut r: R) -> Result<Range, Error> {
         let base = Address::read_from(&mut r)?;
         let prefix_len = r.read_u8().map_err(|_| Error::Parse("Address too short"))?;
+        if prefix_len > base.len * 8 {
+            return Err(Error::Parse("Prefix length exceeds address length"));
+        }
         Ok(Range { base, prefix_len })
     }
 
     #[inline]
-    pub fn write_to<W: Write>(&self, mut w: W) {
-        self.base.write_to(&mut w);
-        w.write_u8(self.prefix_len).expect("Buffer too small")
+    pub fn write_to<W: Write>(&self, mut w: W) -> io::Result<()> {
+        self.base.write_to(&mut w)?;
+        w.write_u8(self.prefix_len)
     }
 }
 
@@ -174,6 +177,9 @@ impl FromStr for Range {
         };
         let prefix_len = u8::from_str(&text[pos + 1..]).map_err(|_| Error::Parse("Failed to parse prefix length"))?;
         let base = Address::from_str(&text[..pos])?;
+        if prefix_len > base.len * 8 {
+            return Err(Error::Parse("Prefix length exceeds address length"));
+        }
         Ok(Range { base, prefix_len })
     }
 }
@@ -231,6 +237,54 @@ mod tests {
     use super::*;
 
     use std::io::Cursor;
+
+    #[test]
+    fn range_matches_reference() {
+        // Compare Range::matches against a naive masking implementation
+        let mut seed: u64 = 0x5eed_1234_5678_9abc;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..5000 {
+            let len = if next() % 2 == 0 { 4 } else { 16 };
+            let mut base = Address { data: [0; 16], len };
+            let mut addr = Address { data: [0; 16], len };
+            for b in base.data[..len as usize].iter_mut() {
+                *b = next() as u8;
+            }
+            for b in addr.data[..len as usize].iter_mut() {
+                *b = next() as u8;
+            }
+            let prefix_len = (next() % u64::from(len) * 8 + 1) as u8;
+            let range = Range { base, prefix_len };
+            // Reference: first prefix_len bits must be identical
+            let expected = (0..prefix_len).all(|bit| {
+                let (byte, off) = ((bit / 8) as usize, 7 - bit % 8);
+                (base.data[byte] >> off) & 1 == (addr.data[byte] >> off) & 1
+            });
+            assert_eq!(expected, range.matches(addr), "range {}/{} vs {:?}", base, prefix_len, addr);
+        }
+    }
+
+    #[test]
+    fn truncated_range_address_never_panics() {
+        let mut wire = Vec::new();
+        "10.0.0.0/8".parse::<Range>().unwrap().write_to(&mut wire).unwrap();
+        "120.45.22.5".parse::<Address>().unwrap().write_to(&mut wire).unwrap();
+        for len in 0..=wire.len() {
+            let _ = Range::read_from(&mut &wire[..len]);
+            let _ = Address::read_from(&mut &wire[..len]);
+        }
+        for pos in 0..wire.len() {
+            let mut mutated = wire.clone();
+            mutated[pos] ^= 1;
+            let _ = Range::read_from(&mut &mutated[..]);
+            let _ = Address::read_from(&mut &mutated[..]);
+        }
+    }
 
     #[test]
     fn address_parse_fmt() {
@@ -300,5 +354,20 @@ mod tests {
         assert!(Range::read_from(Cursor::new(&buf[..5])).is_err()); // Missing prefix length
         buf[0] = 17;
         assert!(Range::read_from(Cursor::new(&buf)).is_err());
+        buf[0] = 4;
+        buf[5] = 33;
+        assert!(Range::read_from(Cursor::new(&buf)).is_err()); // Prefix length exceeds address length
+    }
+
+    #[test]
+    fn range_parse() {
+        assert!(Range::from_str("10.0.0.0/24").is_ok());
+        assert!(Range::from_str("10.0.0.0/32").is_ok());
+        assert!(Range::from_str("10.0.0.0/33").is_err()); // Prefix exceeds address length
+        assert!(Range::from_str("::1/128").is_ok());
+        assert!(Range::from_str("::1/129").is_err()); // Prefix exceeds address length
+        assert!(Range::from_str("78:2d:16:05:01:02/48").is_ok());
+        assert!(Range::from_str("78:2d:16:05:01:02/49").is_err()); // Prefix exceeds address length
+        assert!(Range::from_str("10.0.0.0").is_err()); // Missing prefix
     }
 }

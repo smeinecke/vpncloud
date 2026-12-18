@@ -218,6 +218,9 @@ impl InitMsg {
                             algos.push((algo, speed));
                         }
                     }
+                    // Skip remaining bytes if the field length is not a multiple of 5
+                    let mut rest = vec![0; field_len - count * 5];
+                    r.read_exact(&mut rest).map_err(|_| Error::Parse("Init message too short"))?;
                     algorithms = Some(Algorithms { algorithm_speeds: algos, allow_unencrypted });
                 }
                 _ => {
@@ -423,15 +426,16 @@ impl<P: Payload> InitState<P> {
         }
     }
 
-    pub fn send_ping(&mut self, out: &mut MsgBuffer) {
+    pub fn send_ping(&mut self, out: &mut MsgBuffer) -> Result<(), Error> {
         // create ecdh ephemeral key
         let (ecdh_private_key, ecdh_public_key) = self.create_ecdh_keypair();
         self.ecdh_private_key = Some(ecdh_private_key);
 
         // create stage 1 msg
-        self.send_message(STAGE_PING, Some(ecdh_public_key), out);
+        self.send_message(STAGE_PING, Some(ecdh_public_key), out)?;
 
         self.next_stage = STAGE_PONG;
+        Ok(())
     }
 
     pub fn stage(&self) -> u8 {
@@ -458,11 +462,13 @@ impl<P: Payload> InitState<P> {
         }
     }
 
-    fn derive_master_key(&self, algo: &'static Algorithm, privk: EcdhPrivateKey, pubk: &EcdhPublicKey) -> LessSafeKey {
+    fn derive_master_key(
+        &self, algo: &'static Algorithm, privk: EcdhPrivateKey, pubk: &EcdhPublicKey,
+    ) -> Result<LessSafeKey, Error> {
         agree_ephemeral(privk, pubk, |k| {
             UnboundKey::new(algo, &k[..algo.key_len()]).map(LessSafeKey::new).unwrap()
         })
-        .unwrap()
+        .map_err(|_| Error::CryptoInitFatal("Invalid ECDH public key"))
     }
 
     fn create_ecdh_keypair(&self) -> (EcdhPrivateKey, EcdhPublicKey) {
@@ -475,13 +481,13 @@ impl<P: Payload> InitState<P> {
         (ecdh_private_key, ecdh_public_key)
     }
 
-    fn encrypt_payload(&mut self) -> MsgBuffer {
+    fn encrypt_payload(&mut self) -> Result<MsgBuffer, Error> {
         let mut buffer = MsgBuffer::new(EXTRA_LEN);
-        self.payload.write_to(&mut buffer);
+        self.payload.write_to(&mut buffer)?;
         if let Some(crypto) = &mut self.crypto {
-            crypto.encrypt(&mut buffer);
+            crypto.encrypt(&mut buffer)?;
         }
-        buffer
+        Ok(buffer)
     }
 
     fn decrypt(&mut self, data: &mut MsgBuffer) -> Result<P, Error> {
@@ -496,10 +502,10 @@ impl<P: Payload> InitState<P> {
         h2[0..4].clone_from_slice(&hash[0..4]);
         h2[4..].clone_from_slice(&node_id);
         let d = digest::digest(&digest::SHA256, &h2);
-        hash == d.as_ref()
+        hash[4..] == d.as_ref()[..16]
     }
 
-    fn send_message(&mut self, stage: u8, ecdh_public_key: Option<EcdhPublicKey>, out: &mut MsgBuffer) {
+    fn send_message(&mut self, stage: u8, ecdh_public_key: Option<EcdhPublicKey>, out: &mut MsgBuffer) -> Result<(), Error> {
         debug!("Sending init with stage={}", stage);
         assert!(out.is_empty());
         let mut public_key = [0; ED25519_PUBLIC_KEY_LEN];
@@ -514,18 +520,19 @@ impl<P: Payload> InitState<P> {
                 salted_node_id_hash: self.salted_node_id_hash,
                 ecdh_public_key: ecdh_public_key.unwrap(),
                 algorithms: self.algorithms.clone(),
-                encrypted_payload: self.encrypt_payload(),
+                encrypted_payload: self.encrypt_payload()?,
             },
             STAGE_PENG => InitMsg::Peng {
                 salted_node_id_hash: self.salted_node_id_hash,
-                encrypted_payload: self.encrypt_payload(),
+                encrypted_payload: self.encrypt_payload()?,
             },
             _ => unreachable!(),
         };
         let bytes = out.buffer();
-        let len = msg.write_to(bytes, &self.key_pair).expect("Buffer too small");
+        let len = msg.write_to(bytes, &self.key_pair).map_err(|_| Error::CryptoInit("Init message does not fit buffer"))?;
         self.last_message = Some(bytes[0..len].to_vec());
         out.set_length(len);
+        Ok(())
     }
 
     fn repeat_last_message(&self, out: &mut MsgBuffer) {
@@ -565,7 +572,7 @@ impl<P: Payload> InitState<P> {
     }
 
     pub fn handle_init(&mut self, out: &mut MsgBuffer) -> Result<InitResult<P>, Error> {
-        let (msg, _peer_key) = InitMsg::read_from(out.buffer(), &self.trusted_keys)?;
+        let (msg, _peer_key) = InitMsg::read_from(out.message(), &self.trusted_keys)?;
         out.clear();
         let stage = msg.stage();
         let salted_node_id_hash = *msg.salted_node_id_hash();
@@ -606,23 +613,26 @@ impl<P: Payload> InitState<P> {
                 let algorithm = self.select_algorithm(&algorithms)?;
                 self.selected_algorithm = algorithm.map(|a| a.0);
                 if let Some((algorithm, _speed)) = algorithm {
-                    let master_key = self.derive_master_key(algorithm, my_ecdh_private_key, &ecdh_public_key);
+                    let master_key = self.derive_master_key(algorithm, my_ecdh_private_key, &ecdh_public_key)?;
                     self.crypto = Some(CryptoCore::new(master_key, self.salted_node_id_hash > salted_node_id_hash));
                 }
 
                 // create and send stage 2 reply
-                self.send_message(STAGE_PONG, Some(my_ecdh_public_key), out);
+                self.send_message(STAGE_PONG, Some(my_ecdh_public_key), out)?;
 
                 self.next_stage = STAGE_PENG;
                 Ok(InitResult::Continue)
             }
             InitMsg::Pong { ecdh_public_key, algorithms, mut encrypted_payload, .. } => {
                 // do ecdh agreement and derive master key
-                let ecdh_private_key = self.ecdh_private_key.take().unwrap();
+                let ecdh_private_key = self
+                    .ecdh_private_key
+                    .take()
+                    .ok_or(Error::CryptoInitFatal("Pong without previous ping"))?;
                 let algorithm = self.select_algorithm(&algorithms)?;
                 self.selected_algorithm = algorithm.map(|a| a.0);
                 if let Some((algorithm, _speed)) = algorithm {
-                    let master_key = self.derive_master_key(algorithm, ecdh_private_key, &ecdh_public_key);
+                    let master_key = self.derive_master_key(algorithm, ecdh_private_key, &ecdh_public_key)?;
                     self.crypto = Some(CryptoCore::new(master_key, self.salted_node_id_hash > salted_node_id_hash));
                 }
 
@@ -632,7 +642,7 @@ impl<P: Payload> InitState<P> {
                     .map_err(|_| Error::CryptoInitFatal("Failed to decrypt payload"))?;
 
                 // create and send stage 3 reply
-                self.send_message(STAGE_PENG, None, out);
+                self.send_message(STAGE_PENG, None, out)?;
 
                 self.next_stage = WAITING_TO_CLOSE;
                 self.close_time = 60;
@@ -661,15 +671,52 @@ mod tests {
     use crate::types::NODE_ID_BYTES;
 
     impl Payload for Vec<u8> {
-        fn write_to(&self, buffer: &mut MsgBuffer) {
-            buffer.buffer().write_all(self).expect("Buffer too small");
-            buffer.set_length(self.len())
+        fn write_to(&self, buffer: &mut MsgBuffer) -> Result<(), Error> {
+            buffer.buffer().write_all(self).map_err(|_| Error::Parse("Buffer too small"))?;
+            buffer.set_length(self.len());
+            Ok(())
         }
 
         fn read_from<R: Read>(mut r: R) -> Result<Self, Error> {
             let mut data = Vec::new();
             r.read_to_end(&mut data).map_err(|_| Error::Parse("Buffer too small"))?;
             Ok(data)
+        }
+    }
+
+    fn signed_ping() -> (Vec<u8>, [u8; ED25519_PUBLIC_KEY_LEN]) {
+        let rng = SystemRandom::new();
+        let pkcs8_bytes = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key_pair = Arc::new(Ed25519KeyPair::from_pkcs8(pkcs8_bytes.as_ref()).unwrap());
+        let mut public_key = [0; ED25519_PUBLIC_KEY_LEN];
+        public_key.clone_from_slice(key_pair.public_key().as_ref());
+        let mut node = [0; NODE_ID_BYTES];
+        rng.fill(&mut node).unwrap();
+        let algorithms = Algorithms {
+            algorithm_speeds: smallvec![(&AES_128_GCM, 600.0), (&AES_256_GCM, 500.0), (&CHACHA20_POLY1305, 400.0)],
+            allow_unencrypted: false,
+        };
+        let mut state = InitState::new(node, vec![1], key_pair, Arc::new([public_key]), algorithms);
+        let mut out = MsgBuffer::new(8);
+        state.send_ping(&mut out).unwrap();
+        (out.message().to_vec(), public_key)
+    }
+
+    #[test]
+    fn truncated_init_message_rejected() {
+        let (msg, public_key) = signed_ping();
+        for len in 0..msg.len() {
+            assert!(InitMsg::read_from(&msg[..len], &[public_key]).is_err(), "truncation to {} bytes accepted", len);
+        }
+    }
+
+    #[test]
+    fn tampered_init_message_rejected() {
+        let (msg, public_key) = signed_ping();
+        for pos in 0..msg.len() {
+            let mut mutated = msg.clone();
+            mutated[pos] ^= 1;
+            assert!(InitMsg::read_from(&mutated, &[public_key]).is_err(), "mutation at {} accepted", pos);
         }
     }
 
@@ -697,7 +744,7 @@ mod tests {
     fn normal_init() {
         let (mut sender, mut receiver) = create_pair();
         let mut out = MsgBuffer::new(8);
-        sender.send_ping(&mut out);
+        sender.send_ping(&mut out).unwrap();
         assert_eq!(sender.stage(), STAGE_PONG);
         let result = receiver.handle_init(&mut out).unwrap();
         assert_eq!(receiver.stage(), STAGE_PENG);
@@ -719,7 +766,7 @@ mod tests {
     fn lost_init_sender_recovers() {
         let (mut sender, mut receiver) = create_pair();
         let mut out = MsgBuffer::new(8);
-        sender.send_ping(&mut out);
+        sender.send_ping(&mut out).unwrap();
         assert_eq!(sender.stage(), STAGE_PONG);
         // lost ping, sender recovers
         out.clear();
@@ -734,12 +781,16 @@ mod tests {
         assert_eq!(sender.stage(), WAITING_TO_CLOSE);
         match result {
             InitResult::Success { .. } => {
-                // lost peng, sender recovers
+                // lost peng, receiver resends pong and sender replies with another peng
                 out.clear();
             }
             InitResult::Continue => unreachable!(),
         };
         sender.every_second(&mut out).unwrap();
+        assert!(out.is_empty());
+        receiver.every_second(&mut out).unwrap();
+        let result = sender.handle_init(&mut out).unwrap();
+        assert_eq!(result, InitResult::Continue);
         let result = receiver.handle_init(&mut out).unwrap();
         assert_eq!(receiver.stage(), CLOSING);
         match result {
@@ -752,7 +803,7 @@ mod tests {
     fn lost_init_receiver_recovers() {
         let (mut sender, mut receiver) = create_pair();
         let mut out = MsgBuffer::new(8);
-        sender.send_ping(&mut out);
+        sender.send_ping(&mut out).unwrap();
         assert_eq!(sender.stage(), STAGE_PONG);
         let result = receiver.handle_init(&mut out).unwrap();
         assert_eq!(receiver.stage(), STAGE_PENG);
@@ -784,7 +835,7 @@ mod tests {
     fn timeout() {
         let (mut sender, _receiver) = create_pair();
         let mut out = MsgBuffer::new(8);
-        sender.send_ping(&mut out);
+        sender.send_ping(&mut out).unwrap();
         assert_eq!(sender.stage(), STAGE_PONG);
         for _ in 0..120 {
             out.clear();
@@ -800,7 +851,7 @@ mod tests {
         let (mut sender, _) = create_pair();
         let (_, mut receiver) = create_pair();
         let mut out = MsgBuffer::new(8);
-        sender.send_ping(&mut out);
+        sender.send_ping(&mut out).unwrap();
         assert_eq!(sender.stage(), STAGE_PONG);
         assert!(receiver.handle_init(&mut out).is_err());
     }
@@ -809,7 +860,7 @@ mod tests {
     fn manipulated_message() {
         let (mut sender, mut receiver) = create_pair();
         let mut out = MsgBuffer::new(8);
-        sender.send_ping(&mut out);
+        sender.send_ping(&mut out).unwrap();
         assert_eq!(sender.stage(), STAGE_PONG);
         out.message_mut()[10] ^= 0x01;
         assert!(receiver.handle_init(&mut out).is_err());
@@ -819,9 +870,21 @@ mod tests {
     fn connect_to_self() {
         let (mut sender, _) = create_pair();
         let mut out = MsgBuffer::new(8);
-        sender.send_ping(&mut out);
+        sender.send_ping(&mut out).unwrap();
         assert_eq!(sender.stage(), STAGE_PONG);
         assert!(sender.handle_init(&mut out).is_err());
+    }
+
+    #[test]
+    fn connect_to_self_same_node_id() {
+        // Two init states with the same node id but different salts (e.g. a node connecting
+        // to one of its own addresses) must be detected as a self-connection.
+        let (mut sender, mut receiver) = create_pair();
+        receiver.node_id = sender.node_id;
+        let mut out = MsgBuffer::new(8);
+        sender.send_ping(&mut out).unwrap();
+        assert_eq!(sender.stage(), STAGE_PONG);
+        assert!(receiver.handle_init(&mut out).is_err());
     }
 
     fn test_algorithm_negotiation(
@@ -831,7 +894,7 @@ mod tests {
         sender.algorithms = algos1;
         receiver.algorithms = algos2;
         let mut out = MsgBuffer::new(8);
-        sender.send_ping(&mut out);
+        sender.send_ping(&mut out).unwrap();
         let res = receiver.handle_init(&mut out);
         assert_eq!(res.is_ok(), success);
         if !success {

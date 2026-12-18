@@ -98,6 +98,17 @@ impl Nonce {
             }
         }
     }
+
+    /// Returns the numeric distance `self - older`, saturating at 0.
+    fn distance_to(&self, older: &Nonce) -> u128 {
+        let mut a: u128 = 0;
+        let mut b: u128 = 0;
+        for i in 0..NONCE_LEN {
+            a = a << 8 | u128::from(self.0[i]);
+            b = b << 8 | u128::from(older.0[i]);
+        }
+        a.saturating_sub(b)
+    }
 }
 
 struct CryptoKey {
@@ -106,6 +117,9 @@ struct CryptoKey {
     min_nonce: Nonce,
     next_min_nonce: Nonce,
     seen_nonce: Nonce,
+    // Bit i marks whether the nonce `seen_nonce - i` has been accepted so far,
+    // used to reject replayed messages inside the reordering window.
+    seen_window: u128,
 }
 
 impl CryptoKey {
@@ -118,6 +132,7 @@ impl CryptoKey {
             min_nonce: Nonce::zero(),
             next_min_nonce: Nonce::zero(),
             seen_nonce: Nonce::zero(),
+            seen_window: 0,
         }
     }
 
@@ -155,10 +170,12 @@ impl CryptoCore {
         }
     }
 
-    pub fn encrypt(&mut self, buffer: &mut MsgBuffer) {
+    pub fn encrypt(&mut self, buffer: &mut MsgBuffer) -> Result<(), Error> {
         let data_start = buffer.get_start();
         let data_length = buffer.len();
-        assert!(buffer.get_start() >= EXTRA_LEN);
+        if data_start < EXTRA_LEN || data_length + TAG_LEN > buffer.buffer().len() {
+            return Err(Error::Crypto("Message does not fit buffer"));
+        }
         buffer.set_start(data_start - EXTRA_LEN);
         buffer.set_length(data_length + EXTRA_LEN + TAG_LEN);
         let (extra, data_and_tag) = buffer.message_mut().split_at_mut(EXTRA_LEN);
@@ -173,6 +190,7 @@ impl CryptoCore {
         let nonce = aead::Nonce::assume_unique_for_key(*key.send_nonce.as_bytes());
         let tag = key.key.seal_in_place_separate_tag(nonce, aead::Aad::empty(), data).expect("Failed to encrypt");
         tag_space.clone_from_slice(tag.as_ref());
+        Ok(())
     }
 
     fn decrypt_with_key(key: &mut CryptoKey, nonce: Nonce, data_and_tag: &mut [u8]) -> Result<(), Error> {
@@ -184,15 +202,25 @@ impl CryptoCore {
         key.key
             .open_in_place(crypto_nonce, aead::Aad::empty(), data_and_tag)
             .map_err(|_| Error::Crypto("Failed to decrypt data"))?;
-        // last seen nonce
-        if key.seen_nonce < nonce {
+        // Reject replayed nonces inside the reordering window
+        if nonce > key.seen_nonce {
+            let delta = nonce.distance_to(&key.seen_nonce);
+            key.seen_window = if delta >= 128 { 1 } else { (key.seen_window << delta) | 1 };
             key.seen_nonce = nonce;
+        } else {
+            let delta = key.seen_nonce.distance_to(&nonce);
+            if delta >= 128 || key.seen_window & (1 << delta) != 0 {
+                return Err(Error::Crypto("Replayed nonce rejected"));
+            }
+            key.seen_window |= 1 << delta;
         }
         Ok(())
     }
 
     pub fn decrypt(&mut self, buffer: &mut MsgBuffer) -> Result<(), Error> {
-        assert!(buffer.len() >= EXTRA_LEN + TAG_LEN);
+        if buffer.len() < EXTRA_LEN + TAG_LEN {
+            return Err(Error::Crypto("Input data too short"));
+        }
         let (extra, data_and_tag) = buffer.message_mut().split_at_mut(EXTRA_LEN);
         let key_id;
         let mut nonce;
@@ -246,7 +274,7 @@ pub fn test_speed(algo: &'static aead::Algorithm, max_time: &Duration) -> f64 {
     let start = Instant::now();
     while (Instant::now() - start).as_nanos() < max_time.as_nanos() {
         for _ in 0..1000 {
-            sender.encrypt(&mut buffer);
+            sender.encrypt(&mut buffer).unwrap();
             receiver.decrypt(&mut buffer).unwrap();
         }
         iterations += 1000;
@@ -277,7 +305,7 @@ mod tests {
         let mut buffer = MsgBuffer::new(EXTRA_LEN);
         buffer.clone_from(&plain);
         assert_eq!(&plain[..], buffer.message());
-        sender.encrypt(&mut buffer);
+        sender.encrypt(&mut buffer).unwrap();
         assert_ne!(&plain[..], buffer.message());
         receiver.decrypt(&mut buffer).unwrap();
         assert_eq!(&plain[..], buffer.message());
@@ -303,7 +331,7 @@ mod tests {
         let plain = random_data(1000);
         let mut buffer = MsgBuffer::new(EXTRA_LEN);
         buffer.clone_from(&plain);
-        sender.encrypt(&mut buffer);
+        sender.encrypt(&mut buffer).unwrap();
         let mut d = buffer.clone();
         assert!(receiver.decrypt(&mut d,).is_ok());
         // Tamper with extra data byte 1 (subkey id)
@@ -318,9 +346,11 @@ mod tests {
         d = buffer.clone();
         d.message_mut()[EXTRA_LEN] ^= 1;
         assert!(receiver.decrypt(&mut d).is_err());
-        // Check everything still works
-        d = buffer;
-        assert!(receiver.decrypt(&mut d).is_ok());
+        // Check a fresh message still decrypts
+        let mut fresh = MsgBuffer::new(EXTRA_LEN);
+        fresh.clone_from(&plain);
+        sender.encrypt(&mut fresh).unwrap();
+        assert!(receiver.decrypt(&mut fresh).is_ok());
     }
 
     #[test]
@@ -338,20 +368,32 @@ mod tests {
         test_tampering(&aead::CHACHA20_POLY1305)
     }
 
+    #[test]
+    fn test_decrypt_short_message() {
+        let (_, mut receiver) = create_dummy_pair(&aead::AES_256_GCM);
+        // Messages shorter than EXTRA_LEN + TAG_LEN must be rejected, not panic
+        for len in 0..EXTRA_LEN + TAG_LEN {
+            let mut buffer = MsgBuffer::new(EXTRA_LEN);
+            buffer.set_length(len);
+            assert!(receiver.decrypt(&mut buffer).is_err());
+        }
+    }
+
     fn test_nonce_pinning(algo: &'static aead::Algorithm) {
         let (mut sender, mut receiver) = create_dummy_pair(algo);
         let plain = random_data(1000);
         let mut buffer = MsgBuffer::new(EXTRA_LEN);
         buffer.clone_from(&plain);
-        sender.encrypt(&mut buffer);
+        sender.encrypt(&mut buffer).unwrap();
         {
             let mut d = buffer.clone();
             assert!(receiver.decrypt(&mut d).is_ok());
         }
         receiver.every_second();
         {
+            // The same message replayed inside the window must be rejected
             let mut d = buffer.clone();
-            assert!(receiver.decrypt(&mut d).is_ok());
+            assert!(receiver.decrypt(&mut d).is_err());
         }
         receiver.every_second();
         {
@@ -360,7 +402,7 @@ mod tests {
         }
         let mut buffer = MsgBuffer::new(EXTRA_LEN);
         buffer.clone_from(&plain);
-        sender.encrypt(&mut buffer);
+        sender.encrypt(&mut buffer).unwrap();
         assert!(receiver.decrypt(&mut buffer).is_ok());
     }
 
@@ -385,31 +427,31 @@ mod tests {
         let mut buffer = MsgBuffer::new(EXTRA_LEN);
         buffer.clone_from(&plain);
 
-        sender.encrypt(&mut buffer);
+        sender.encrypt(&mut buffer).unwrap();
         assert!(receiver.decrypt(&mut buffer).is_ok());
 
         let new_key = random_data(algo.key_len());
         receiver.rotate_key(LessSafeKey::new(UnboundKey::new(algo, &new_key).unwrap()), 1, false);
-        receiver.encrypt(&mut buffer);
+        receiver.encrypt(&mut buffer).unwrap();
         assert!(sender.decrypt(&mut buffer).is_ok());
-        sender.encrypt(&mut buffer);
+        sender.encrypt(&mut buffer).unwrap();
         assert!(receiver.decrypt(&mut buffer).is_ok());
         sender.rotate_key(LessSafeKey::new(UnboundKey::new(algo, &new_key).unwrap()), 1, true);
-        receiver.encrypt(&mut buffer);
+        receiver.encrypt(&mut buffer).unwrap();
         assert!(sender.decrypt(&mut buffer).is_ok());
-        sender.encrypt(&mut buffer);
+        sender.encrypt(&mut buffer).unwrap();
         assert!(receiver.decrypt(&mut buffer).is_ok());
         let new_key = random_data(algo.key_len());
         sender.rotate_key(LessSafeKey::new(UnboundKey::new(algo, &new_key).unwrap()), 2, true);
-        sender.encrypt(&mut buffer);
+        sender.encrypt(&mut buffer).unwrap();
         assert!(receiver.decrypt(&mut buffer).is_err());
-        receiver.encrypt(&mut buffer);
+        receiver.encrypt(&mut buffer).unwrap();
         assert!(sender.decrypt(&mut buffer).is_ok());
 
         receiver.rotate_key(LessSafeKey::new(UnboundKey::new(algo, &new_key).unwrap()), 2, false);
-        receiver.encrypt(&mut buffer);
+        receiver.encrypt(&mut buffer).unwrap();
         assert!(sender.decrypt(&mut buffer).is_ok());
-        sender.encrypt(&mut buffer);
+        sender.encrypt(&mut buffer).unwrap();
         assert!(receiver.decrypt(&mut buffer).is_ok());
     }
 
@@ -430,7 +472,7 @@ mod tests {
 
     #[test]
     fn test_core_size() {
-        assert_eq!(2384, mem::size_of::<CryptoCore>());
+        assert_eq!(2448, mem::size_of::<CryptoCore>());
     }
 
     #[test]

@@ -132,6 +132,8 @@ impl NodeInfo {
                     rp.read_exact(&mut data).map_err(|_| Error::Message("Truncated message"))?;
                 }
             }
+            // Consume remaining bytes if the part was longer than its decoded contents
+            io::copy(&mut rp, &mut io::sink()).map_err(|_| Error::Message("Truncated message"))?;
             r = rp.into_inner();
         }
         let node_id = match node_id {
@@ -232,7 +234,7 @@ impl NodeInfo {
             Self::encode_part(&mut cursor, Self::PART_PEERS, |cursor| self.encode_peer_list_part(cursor))?;
             Self::encode_part(&mut cursor, Self::PART_CLAIMS, |mut cursor| {
                 for c in &self.claims {
-                    c.write_to(&mut cursor);
+                    c.write_to(&mut cursor)?;
                 }
                 Ok(())
             })?;
@@ -249,17 +251,59 @@ impl NodeInfo {
         Ok(())
     }
 
-    pub fn encode(&self, buffer: &mut MsgBuffer) {
-        self.encode_internal(buffer).expect("Buffer too small")
+    pub fn encode(&self, buffer: &mut MsgBuffer) -> Result<(), Error> {
+        self.encode_internal(buffer).map_err(|_| Error::Message("NodeInfo does not fit buffer"))
     }
 }
 
 impl Payload for NodeInfo {
-    fn write_to(&self, buffer: &mut MsgBuffer) {
+    fn write_to(&self, buffer: &mut MsgBuffer) -> Result<(), Error> {
         self.encode(buffer)
     }
 
     fn read_from<R: Read>(r: R) -> Result<Self, Error> {
         Self::decode(r)
     }
+}
+
+#[test]
+fn decode_truncated_and_mutated_never_panics() {
+    let info = NodeInfo {
+        node_id: [3; NODE_ID_BYTES],
+        peers: smallvec![],
+        claims: smallvec!["10.0.0.0/8".parse().unwrap()],
+        peer_timeout: Some(300),
+        addrs: smallvec![],
+    };
+    let mut buffer = MsgBuffer::new(100);
+    info.write_to(&mut buffer).unwrap();
+    let data = buffer.message().to_vec();
+    for len in 0..=data.len() {
+        let _ = NodeInfo::decode(&mut &data[..len]);
+    }
+    for pos in 0..data.len() {
+        let mut mutated = data.clone();
+        mutated[pos] ^= 1;
+        let _ = NodeInfo::decode(&mut &mutated[..]);
+    }
+}
+
+#[test]
+fn decode_padded_parts() {
+    // A node info message where the peer_timeout part declares a larger
+    // length than its content; the remaining bytes must be skipped, not
+    // parsed as the next part header
+    let node_id = [7; NODE_ID_BYTES];
+    let mut data = vec![];
+    data.push(NodeInfo::PART_PEER_TIMEOUT);
+    data.write_u16::<NetworkEndian>(4).unwrap(); // 2 bytes value + 2 bytes padding
+    data.write_u16::<NetworkEndian>(300).unwrap();
+    data.write_all(&[0xaa, 0xbb]).unwrap(); // padding
+    data.push(NodeInfo::PART_NODEID);
+    data.write_u16::<NetworkEndian>(NODE_ID_BYTES as u16).unwrap();
+    data.write_all(&node_id).unwrap();
+    data.push(NodeInfo::PART_END);
+    let info = NodeInfo::decode(Cursor::new(&data)).unwrap();
+    assert_eq!(Some(300), info.peer_timeout);
+    assert_eq!(node_id, info.node_id);
 }

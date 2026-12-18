@@ -37,7 +37,7 @@ const SPEED_TEST_TIME: f32 = 0.1;
 const ROTATE_INTERVAL: usize = 120;
 
 pub trait Payload: Debug + PartialEq + Sized {
-    fn write_to(&self, buffer: &mut MsgBuffer);
+    fn write_to(&self, buffer: &mut MsgBuffer) -> Result<(), Error>;
     fn read_from<R: Read>(r: R) -> Result<Self, Error>;
 }
 
@@ -267,7 +267,7 @@ impl<P: Payload> PeerCrypto<P> {
         if init.stage() != init::STAGE_PING {
             Err(Error::InvalidCryptoState("Initialization already ongoing"))
         } else {
-            init.send_ping(out);
+            init.send_ping(out)?;
             out.prepend_byte(INIT_MESSAGE_FIRST_BYTE);
             Ok(())
         }
@@ -346,8 +346,7 @@ impl<P: Payload> PeerCrypto<P> {
         if self.unencrypted {
             return Ok(());
         }
-        self.get_core()?.encrypt(buffer);
-        Ok(())
+        self.get_core()?.encrypt(buffer)
     }
 
     fn decrypt_message(&mut self, buffer: &mut MsgBuffer) -> Result<(), Error> {
@@ -372,6 +371,9 @@ impl<P: Payload> PeerCrypto<P> {
             // HOT PATH
             debug!("Received encrypted message");
             self.decrypt_message(buffer)?;
+            if buffer.is_empty() {
+                return Err(Error::Crypto("Message contains no type header"));
+            }
             let msg_type = buffer.take_prefix();
             if msg_type == MESSAGE_TYPE_ROTATION {
                 // COLD PATH
