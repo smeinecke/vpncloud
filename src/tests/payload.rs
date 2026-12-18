@@ -24,6 +24,36 @@ fn switch_delivers() {
     assert_eq!(Some(payload), sim.pop_payload(node2));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn batched_receive_processes_all() {
+    // When several datagrams pile up in the kernel queue they are received
+    // in one batched syscall. All of them must be processed, in order.
+    let config = Config { device_type: Type::Tap, ..Config::default() };
+    let mut sim = TapSimulator::new();
+    let node1 = sim.add_node(false, &config);
+    let node2 = sim.add_node(false, &config);
+
+    sim.connect(node1, node2);
+    sim.simulate_all_messages();
+    assert!(sim.is_connected(node1, node2));
+    assert!(sim.is_connected(node2, node1));
+
+    let payloads: Vec<Vec<u8>> = (0u8..5)
+        .map(|i| vec![2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, i, 3, 4, 5])
+        .collect();
+    for payload in &payloads {
+        sim.put_payload(node1, payload.clone());
+    }
+    // The messages are queued on the wire; deliver them to node2 in one batch
+    sim.simulate_batch_delivery(node2);
+
+    for payload in &payloads {
+        assert_eq!(Some(payload.clone()), sim.pop_payload(node2));
+    }
+    assert_eq!(None, sim.pop_payload(node2));
+}
+
 #[test]
 fn switch_learns() {
     let config = Config { device_type: Type::Tap, ..Config::default() };

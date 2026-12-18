@@ -47,6 +47,8 @@ const RESOLVE_INTERVAL: Time = 300;
 pub const STATS_INTERVAL: Time = 60;
 const OWN_ADDRESS_RESET_INTERVAL: Time = 300;
 const SPACE_BEFORE: usize = 100;
+#[cfg(target_os = "linux")]
+const RECV_BATCH_SIZE: usize = 16;
 
 struct PeerData {
     addrs: AddrList,
@@ -900,9 +902,8 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
         }
     }
 
-    fn handle_socket_event(&mut self, buffer: &mut MsgBuffer) {
+    fn process_socket_message(&mut self, src: SocketAddr, buffer: &mut MsgBuffer) {
         // HOT PATH
-        let src = try_fail!(self.socket.receive(buffer), "Failed to read from network socket: {}");
         self.traffic.count_in_traffic(src, buffer.len());
         match self.handle_net_message(src, buffer) {
             Err(e @ Error::CryptoInitFatal(_)) => {
@@ -929,6 +930,27 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
         }
     }
 
+    #[cfg(any(test, not(target_os = "linux")))]
+    fn handle_socket_event(&mut self, buffer: &mut MsgBuffer) {
+        // HOT PATH
+        let src = try_fail!(self.socket.receive(buffer), "Failed to read from network socket: {}");
+        self.process_socket_message(src, buffer);
+    }
+
+    /// Receives a batch of datagrams in a single syscall and processes each.
+    #[cfg(target_os = "linux")]
+    fn handle_socket_batch(&mut self, buffers: &mut [MsgBuffer], addrs: &mut [SocketAddr]) {
+        // HOT PATH
+        match self.socket.receive_batch(buffers, addrs) {
+            Ok(count) => {
+                for i in 0..count {
+                    self.process_socket_message(addrs[i], &mut buffers[i]);
+                }
+            }
+            Err(e) => error!("Failed to read from network socket: {}", e),
+        }
+    }
+
     fn handle_device_event(&mut self, buffer: &mut MsgBuffer) {
         // HOT PATH
         try_fail!(self.device.read(buffer), "Failed to read from device: {}");
@@ -951,6 +973,10 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             "Failed to setup poll: {}"
         );
         let mut buffer = MsgBuffer::new(SPACE_BEFORE);
+        #[cfg(target_os = "linux")]
+        let mut batch_buffers: Vec<MsgBuffer> = (0..RECV_BATCH_SIZE).map(|_| MsgBuffer::new(SPACE_BEFORE)).collect();
+        #[cfg(target_os = "linux")]
+        let mut batch_addrs = [SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0); RECV_BATCH_SIZE];
         let mut poll_error = false;
         self.config.call_hook("vpn_started", vec![("IFNAME", self.device.ifname())], true);
         for evt in waiter {
@@ -965,7 +991,12 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
                     poll_error = true;
                 }
                 WaitResult::Timeout => {}
-                WaitResult::Socket => self.handle_socket_event(&mut buffer),
+                WaitResult::Socket => {
+                    #[cfg(target_os = "linux")]
+                    self.handle_socket_batch(&mut batch_buffers, &mut batch_addrs);
+                    #[cfg(not(target_os = "linux"))]
+                    self.handle_socket_event(&mut buffer);
+                }
                 WaitResult::Device => self.handle_device_event(&mut buffer),
             }
             if self.next_housekeep < TS::now() {
@@ -1016,6 +1047,13 @@ impl<P: Protocol> GenericCloud<MockDevice, P, MockSocket, MockTimeSource> {
     pub fn trigger_socket_event(&mut self) {
         let mut buffer = MsgBuffer::new(SPACE_BEFORE);
         self.handle_socket_event(&mut buffer);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn trigger_socket_batch(&mut self) {
+        let mut buffers: Vec<MsgBuffer> = (0..RECV_BATCH_SIZE).map(|_| MsgBuffer::new(SPACE_BEFORE)).collect();
+        let mut addrs = [SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0); RECV_BATCH_SIZE];
+        self.handle_socket_batch(&mut buffers, &mut addrs);
     }
 
     pub fn trigger_device_event(&mut self) {

@@ -238,4 +238,34 @@ impl<P: Protocol> Simulator<P> {
     pub fn inject_message(&mut self, src: SocketAddr, dst: SocketAddr, data: Vec<u8>) {
         self.messages.push_back((src, dst, data));
     }
+
+    /// Moves all queued messages for `dst` into its socket input queue at
+    /// once, simulating datagrams piling up in the kernel, and processes
+    /// them with a single batched socket event.
+    #[cfg(target_os = "linux")]
+    pub fn simulate_batch_delivery(&mut self, dst: SocketAddr) {
+        let mut rest = VecDeque::new();
+        let mut pending = vec![];
+        for msg in self.messages.drain(..) {
+            if msg.1 == dst {
+                pending.push(msg);
+            } else {
+                rest.push_back(msg);
+            }
+        }
+        self.messages = rest;
+        assert!(!pending.is_empty(), "no messages queued for batch delivery");
+        let node = self.nodes.get_mut(&dst).unwrap();
+        for (src, _, data) in pending {
+            node.socket().put_inbound(src, data);
+        }
+        DebugLogger::set_node(node.get_num());
+        node.trigger_socket_batch();
+        DebugLogger::set_node(0);
+        let sock = node.socket();
+        let src = dst;
+        while let Some((dst2, data)) = sock.pop_outbound() {
+            self.messages.push_back((src, dst2, data));
+        }
+    }
 }
