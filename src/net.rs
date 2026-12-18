@@ -163,7 +163,7 @@ impl Socket for UdpSocket {
         // additional datagrams are returned without blocking as available.
         let ret = loop {
             let ret = unsafe {
-                libc::recvmmsg(self.as_raw_fd(), msgs.as_mut_ptr(), count as libc::c_uint, libc::MSG_WAITFORONE, std::ptr::null_mut())
+                libc::recvmmsg(self.as_raw_fd(), msgs.as_mut_ptr(), count as _, libc::MSG_WAITFORONE as _, std::ptr::null_mut())
             };
             if ret >= 0 {
                 break ret as usize;
@@ -206,7 +206,7 @@ impl Socket for UdpSocket {
             msgs[i].msg_hdr.msg_iovlen = 1;
         }
         let ret = loop {
-            let ret = unsafe { libc::sendmmsg(self.as_raw_fd(), msgs.as_mut_ptr(), count as libc::c_uint, 0) };
+            let ret = unsafe { libc::sendmmsg(self.as_raw_fd(), msgs.as_mut_ptr(), count as _, 0) };
             if ret >= 0 {
                 break ret as usize;
             }
