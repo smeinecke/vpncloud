@@ -39,12 +39,15 @@ pub fn parse_listen(addr: &str, default_port: u16) -> SocketAddr {
     if let Some(addr) = addr.strip_prefix("*:") {
         let port = try_fail!(addr.parse::<u16>(), "Invalid port: {}");
         SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)
-    } else if addr.contains(':') {
-        try_fail!(addr.parse::<SocketAddr>(), "Invalid address: {}: {}", addr)
+    } else if let Ok(addr) = addr.parse::<SocketAddr>() {
+        addr
     } else if let Ok(port) = addr.parse::<u16>() {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)
     } else {
-        let ip = try_fail!(addr.parse::<IpAddr>(), "Invalid addr: {}");
+        // Accept bare and bracketed IP addresses without port, e.g. "::1"
+        // and "[::1]", both of which fail to parse as socket addresses
+        let bare = addr.strip_prefix('[').and_then(|a| a.strip_suffix(']')).unwrap_or(addr);
+        let ip = try_fail!(bare.parse::<IpAddr>(), "Invalid addr: {}");
         SocketAddr::new(ip, default_port)
     }
 }
@@ -168,6 +171,23 @@ impl Socket for MockSocket {
 
     fn create_port_forwarding(&self) -> Option<PortForwarding> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_listen_variants() {
+        assert_eq!("[::]:3210".parse::<SocketAddr>().unwrap(), parse_listen("3210", 80));
+        assert_eq!("[::]:3210".parse::<SocketAddr>().unwrap(), parse_listen("*:3210", 80));
+        assert_eq!("1.2.3.4:3210".parse::<SocketAddr>().unwrap(), parse_listen("1.2.3.4:3210", 80));
+        assert_eq!("1.2.3.4:80".parse::<SocketAddr>().unwrap(), parse_listen("1.2.3.4", 80));
+        assert_eq!("[::1]:3210".parse::<SocketAddr>().unwrap(), parse_listen("[::1]:3210", 80));
+        // Bare and bracketed IPv6 addresses without port must not abort
+        assert_eq!("[::1]:80".parse::<SocketAddr>().unwrap(), parse_listen("::1", 80));
+        assert_eq!("[::1]:80".parse::<SocketAddr>().unwrap(), parse_listen("[::1]", 80));
     }
 }
 
