@@ -26,6 +26,8 @@ This project follows [semantic versioning](http://semver.org).
 - [fixed] One failing peer aborted broadcast messages for all remaining peers
 - [fixed] Listen addresses given as bare IPv6 addresses without port were rejected
 - [fixed] Invalid crypto algorithms or keys in config files panicked instead of reporting an error
+- [changed] Broadcast messages reuse a scratch buffer instead of zeroing a fresh 64k message buffer per packet
+- [changed] Network datagrams are received in batches of up to 16 per syscall on Linux, reducing per-packet syscall overhead when datagrams queue up under load
 
 ### v2.3.0 (2021-12-23)
 
