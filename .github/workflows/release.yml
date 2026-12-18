@@ -82,19 +82,30 @@ jobs:
         run: |
           set -e
           chmod +x static/vpncloud_*_static_*
-          qemu-aarch64-static static/vpncloud_*_static_arm64 --version
-          qemu-arm-static static/vpncloud_*_static_armhf --version
-          qemu-arm-static static/vpncloud_*_static_armel --version
-          static/vpncloud_*_static_amd64 --version
+          # qemu binary names differ across runner images; binfmt is the last resort
+          run() {
+            local q; q=$(command -v "qemu-$1-static" || command -v "qemu-$1" || true)
+            if [ -n "$q" ]; then QEMU_LD_PREFIX="$2" "$q" "$3" --version
+            else QEMU_LD_PREFIX="$2" "$3" --version; fi
+          }
+          run aarch64 "" static/vpncloud_*_static_arm64
+          run arm "" static/vpncloud_*_static_armhf
+          run arm "" static/vpncloud_*_static_armel
+          run x86_64 "" static/vpncloud_*_static_amd64
       - name: Smoke-test deb binaries under qemu
         run: |
           set -e
+          run() {
+            local q; q=$(command -v "qemu-$1-static" || command -v "qemu-$1" || true)
+            if [ -n "$q" ]; then QEMU_LD_PREFIX="$2" "$q" "$3" --version
+            else QEMU_LD_PREFIX="$2" "$3" --version; fi
+          }
           extract() { dpkg -x "deb/vpncloud_*_$1.deb" /tmp/deb-$1; }
-          extract amd64 && /tmp/deb-amd64/usr/bin/vpncloud --version
-          extract i386 && qemu-i386-static -L /usr/i686-linux-gnu /tmp/deb-i386/usr/bin/vpncloud --version
-          extract armel && qemu-arm-static -L /usr/arm-linux-gnueabi /tmp/deb-armel/usr/bin/vpncloud --version
-          extract armhf && qemu-arm-static -L /usr/arm-linux-gnueabihf /tmp/deb-armhf/usr/bin/vpncloud --version
-          extract arm64 && qemu-aarch64-static -L /usr/aarch64-linux-gnu /tmp/deb-arm64/usr/bin/vpncloud --version
+          extract amd64 && run x86_64 "" /tmp/deb-amd64/usr/bin/vpncloud
+          extract i386 && run i386 /usr/i686-linux-gnu /tmp/deb-i386/usr/bin/vpncloud
+          extract armel && run arm /usr/arm-linux-gnueabi /tmp/deb-armel/usr/bin/vpncloud
+          extract armhf && run arm /usr/arm-linux-gnueabihf /tmp/deb-armhf/usr/bin/vpncloud
+          extract arm64 && run aarch64 /usr/aarch64-linux-gnu /tmp/deb-arm64/usr/bin/vpncloud
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
