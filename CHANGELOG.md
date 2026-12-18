@@ -19,6 +19,13 @@ This project follows [semantic versioning](http://semver.org).
 - [fixed] Local address detection probed 8.8.8.8 even when bound to a concrete address, breaking isolated networks
 - [fixed] Fix error when IPv6 is not available
 - [fixed] Several panics and integer underflows on malformed input, small peer timeouts, /0 prefixes and short BSD packets
+- [fixed] Keys and beacons starting with zero bytes failed to round-trip through base62 encoding
+- [fixed] Close messages in unencrypted mode were misparsed as init messages and dropped
+- [fixed] Peers given as bracketed IPv6 addresses with explicit ports were rejected
+- [fixed] Peers narrowing their claim set kept stale claims routing traffic for their full lifetime
+- [fixed] One failing peer aborted broadcast messages for all remaining peers
+- [fixed] Listen addresses given as bare IPv6 addresses without port were rejected
+- [fixed] Invalid crypto algorithms or keys in config files panicked instead of reporting an error
 
 ### v2.3.0 (2021-12-23)
 
