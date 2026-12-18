@@ -125,6 +125,24 @@ fn run_script(script: &str, ifname: &str) {
     }
 }
 
+/// Appends the default port to a peer address unless it already has one.
+///
+/// A port is present when a colon follows the closing bracket of an IPv6
+/// address (`[::1]:5000`) or when an unbracketed address contains exactly one
+/// colon (`1.2.3.4:5000`). Unbracketed IPv6 addresses contain multiple colons
+/// and never carry a port in this notation.
+fn normalize_peer_addr(addr: &str, default_port: u16) -> String {
+    let has_port = match addr.rfind(']') {
+        Some(pos) => addr[pos..].contains(':'),
+        None => addr.matches(':').count() == 1,
+    };
+    if has_port {
+        addr.to_string()
+    } else {
+        format!("{}:{}", addr, default_port)
+    }
+}
+
 fn parse_ip_netmask(addr: &str) -> Result<(Ipv4Addr, Ipv4Addr), String> {
     let (ip_str, len_str) = match addr.find('/') {
         Some(pos) => (&addr[..pos], &addr[pos + 1..]),
@@ -192,11 +210,8 @@ fn run<P: Protocol, S: Socket>(config: Config, socket: S) {
     };
     let mut cloud =
         GenericCloud::<TunTapDevice, P, S, SystemTimeSource>::new(&config, socket, device, port_forwarding, stats_file);
-    for mut addr in config.peers {
-        if addr.find(':').unwrap_or(0) <= addr.find(']').unwrap_or(0) {
-            // : not present or only in IPv6 address
-            addr = format!("{}:{}", addr, DEFAULT_PORT)
-        }
+    for addr in config.peers {
+        let addr = normalize_peer_addr(&addr, DEFAULT_PORT);
         try_fail!(cloud.connect(&addr as &str), "Failed to send message to {}: {}", &addr);
         cloud.add_reconnect_peer(addr);
     }
@@ -336,6 +351,23 @@ fn main() {
         Type::Tap => run::<payload::Frame, _>(config, socket),
         Type::Tun => run::<payload::Packet, _>(config, socket),
     }
+}
+
+#[test]
+fn test_normalize_peer_addr() {
+    // IPv4 and hostnames
+    assert_eq!("1.2.3.4:3210", normalize_peer_addr("1.2.3.4", 3210));
+    assert_eq!("1.2.3.4:500", normalize_peer_addr("1.2.3.4:500", 3210));
+    assert_eq!("example.com:3210", normalize_peer_addr("example.com", 3210));
+    assert_eq!("example.com:500", normalize_peer_addr("example.com:500", 3210));
+    // IPv6 without brackets gets the port appended (Rust resolves the last
+    // colon as port separator in this case)
+    assert_eq!("::1:3210", normalize_peer_addr("::1", 3210));
+    // Bracketed IPv6
+    assert_eq!("[::1]:3210", normalize_peer_addr("[::1]", 3210));
+    // Bracketed IPv6 with port must be left unchanged
+    assert_eq!("[::1]:5000", normalize_peer_addr("[::1]:5000", 3210));
+    assert_eq!("[2001:db8::1]:5000", normalize_peer_addr("[2001:db8::1]:5000", 3210));
 }
 
 #[test]
