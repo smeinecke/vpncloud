@@ -58,12 +58,37 @@ cargo audit
 Expected: 0 vulnerabilities, warnings for `daemonize` (unmaintained) and
 `unsafe-libyaml` (serde_yaml_ng backend).
 
+## Performance analysis
+
+Facts learned from measuring real daemon CPU in the e2e environment
+(UDP flood, TUN mode, aes256):
+
+- Forwarding nodes are CPU-bound at 100 percent of one core; the daemon
+  is single-threaded.
+- Roughly 85 percent of CPU time is kernel/syscall time, around 10-15
+  percent userspace. Throughput gains require cutting per-packet kernel
+  work, not userspace micro-optimizations.
+- The throughput ceiling is gated by the unbatchable per-packet work:
+  tun reads (one frame per syscall) and UDP sends. Receive batching
+  engages but does not raise the ceiling in symmetric forwarding tests.
+- TCP throughput tests are useless for measuring batching effects:
+  TCP self-paces, so receive queues rarely build up. Use UDP floods.
+- Userspace per-packet costs that mattered: the 64 KB MsgBuffer zeroing
+  (about 500 ns when actually written) hit every broadcast packet before
+  the scratch-buffer reuse.
+
+For callgrind profiling, build a bench target with `harness = false`
+that loops the simulator hot path - otherwise the binary runs the unit
+test harness instead. Symbols need `RUSTFLAGS="-C strip=none"` because
+the release profile strips. perf is blocked on this host
+(kernel.perf_event_paranoid=4); valgrind/callgrind works.
+
 ## Conventions and pitfalls
 
 - `Simulator::simulate_time(t)` takes an absolute end time, not a duration.
 - Peer removal happens in `Cloud::housekeep`, not in the crypto layer.
-- `MsgBuffer::new` zeroes a 64 KB array; it is already allocated once per
-  call site, not per peer/packet.
+- `MsgBuffer::new` zeroes a 64 KB array; construction is cheap only if the
+  memory is never written. Unicast/broadcast paths reuse long-lived buffers.
 - Plain (`--mode normal` unencrypted) transport still requires
   `--password`/`--private-key` for peer authentication.
 - Commit messages: imperative, no emoji; use `-` not em dashes.
