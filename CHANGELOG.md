@@ -4,6 +4,8 @@ This project follows [semantic versioning](http://semver.org).
 
 ### UNRELEASED
 
+### v2.4.0 (2026-12-18)
+
 - [added] End-to-end test suite running real daemons in separate network namespaces (contrib/e2e), covering TUN/TAP, all ciphers, peer exchange, beacon discovery, link impairment and a throughput floor
 - [added] Performance regression gate `benches/perf_gate.rs` measuring crypto, parsing, claim-table lookups and the full packet path against a baseline
 - [added] Fuzzing workflow and seven cargo-fuzz targets for parsers, messages, beacons, config and decryption
@@ -12,7 +14,7 @@ This project follows [semantic versioning](http://semver.org).
 - [changed] Replaced serde_yaml with the maintained serde_yaml_ng fork
 - [changed] Removed unused yaml-rust dependency
 - [changed] Replaced fnv hashing with ahash in hot-path tables
-- [changed] Changed Rust version to 1.75.0
+- [changed] Changed Rust version to 1.96.0
 - [changed] Updated dependencies (fixing RUSTSEC advisories), including tungstenite 0.30 and criterion 0.8
 - [fixed] Reject replayed nonces inside the reordering window
 - [fixed] Beacons and peer advertisements were empty for the first minutes after startup
@@ -28,6 +30,8 @@ This project follows [semantic versioning](http://semver.org).
 - [fixed] Invalid crypto algorithms or keys in config files panicked instead of reporting an error
 - [changed] Broadcast messages reuse a scratch buffer instead of zeroing a fresh 64k message buffer per packet
 - [changed] Network datagrams are received in batches of up to 16 per syscall on Linux, reducing per-packet syscall overhead when datagrams queue up under load
+- [changed] Network datagrams are staged and transmitted in batches on Linux when the event loop falls behind, cutting per-datagram send syscalls
+- [added] Release pipeline producing deb and rpm packages and static binaries for five architectures, a GitHub release and a signed APT repository
 - [changed] Outgoing datagrams are staged and sent in batches when the event loop is behind, raising saturated forwarding throughput by about 10 percent
 
 ### v2.3.0 (2021-12-23)
