@@ -125,7 +125,10 @@ jobs:
           gh release create "$VERSION" \
             --title "VpnCloud $VERSION" \
             --generate-notes \
-            deb/*.deb rpm/*.rpm static/vpncloud_*
+            deb/*.deb rpm/*.rpm static/vpncloud_* \
+          || gh release upload "$VERSION" \
+            deb/*.deb rpm/*.rpm static/vpncloud_* \
+            --clobber
 
   apt-publish:
     if: startsWith(github.ref, 'refs/tags/')
