@@ -174,25 +174,29 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
 
     /// Sends the message to all peers
     ///
-    /// # Errors
-    /// Returns an `Error::SocketError` when the underlying system call fails or only part of the
-    /// message could be sent (can this even happen?).
-    /// Some messages could have been sent.
+    /// Failures for single peers are logged and skipped so that one failing
+    /// peer cannot prevent delivery to the remaining peers.
     #[inline]
     fn broadcast_msg(&mut self, type_: u8, msg: &mut MsgBuffer) -> Result<(), Error> {
         debug!("Broadcasting message type {}, {:?} bytes to {} peers", type_, msg.len(), self.peers.len());
         let mut msg_data = MsgBuffer::new(100);
         for (addr, peer) in &mut self.peers {
+            let addr = *addr;
             msg_data.set_start(msg.get_start());
             msg_data.set_length(msg.len());
             msg_data.message_mut().clone_from_slice(msg.message());
-            peer.crypto.send_message(type_, &mut msg_data)?;
-            self.traffic.count_out_traffic(*addr, msg_data.len());
-            match self.socket.send(msg_data.message(), *addr) {
-                Ok(written) if written == msg_data.len() => Ok(()),
-                Ok(_) => Err(Error::Socket("Sent out truncated packet")),
-                Err(e) => Err(Error::SocketIo("IOError when sending", e)),
-            }?
+            // A single failing peer must not abort the broadcast for all
+            // other peers, so errors are only logged here
+            if let Err(err) = peer.crypto.send_message(type_, &mut msg_data) {
+                error!("Failed to encrypt broadcast for {}: {}", addr_nice(addr), err);
+                continue;
+            }
+            self.traffic.count_out_traffic(addr, msg_data.len());
+            match self.socket.send(msg_data.message(), addr) {
+                Ok(written) if written == msg_data.len() => (),
+                Ok(_) => error!("Sent out truncated packet to {}", addr_nice(addr)),
+                Err(e) => error!("IOError when sending to {}: {}", addr_nice(addr), e),
+            }
         }
         Ok(())
     }
@@ -540,7 +544,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
                     f,
                     "  - \"{}\": {{ ttl_secs: {}, crypto: {} }}",
                     addr_nice(*addr),
-                    data.timeout - now,
+                    (data.timeout - now).max(0),
                     data.crypto.algorithm_name()
                 )?;
             }
