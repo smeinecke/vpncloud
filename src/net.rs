@@ -41,6 +41,27 @@ pub trait Socket: AsRawFd + Sized {
         addrs[0] = self.receive(&mut buffers[0])?;
         Ok(1)
     }
+    /// Sends up to `count` datagrams in one call, where datagram `i` consists
+    /// of `messages[i]` addressed to `addrs[i]`, and returns the number of
+    /// datagrams sent. The default implementation sends them one by one;
+    /// implementations can override it to batch syscalls.
+    fn send_batch(&mut self, messages: &[&[u8]], addrs: &[SocketAddr]) -> Result<usize, io::Error> {
+        let count = messages.len().min(addrs.len());
+        let mut sent = 0;
+        for i in 0..count {
+            match self.send(messages[i], addrs[i]) {
+                Ok(written) if written == messages[i].len() => sent += 1,
+                Ok(_) => return Err(io::Error::new(ErrorKind::Other, "Sent out truncated packet")),
+                Err(e) => {
+                    if sent > 0 {
+                        return Ok(sent);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(sent)
+    }
     fn send(&mut self, data: &[u8], addr: SocketAddr) -> Result<usize, io::Error>;
     fn address(&self) -> Result<SocketAddr, io::Error>;
     fn create_port_forwarding(&self) -> Option<PortForwarding>;
@@ -79,6 +100,25 @@ unsafe fn sockaddr_to_socket_addr(addr: &libc::sockaddr_storage) -> Option<Socke
             Some(SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr))), u16::from_be(a.sin_port)))
         }
         _ => None,
+    }
+}
+
+/// Encodes a `SocketAddr` as a libc IPv6 socket address.
+///
+/// The daemon always binds IPv6 sockets; IPv4 peers are represented as
+/// IPv4-mapped IPv6 addresses.
+#[cfg(target_os = "linux")]
+fn socket_addr_to_sockaddr(addr: SocketAddr) -> libc::sockaddr_in6 {
+    let ip = match addr.ip() {
+        IpAddr::V4(ip4) => ip4.to_ipv6_mapped(),
+        IpAddr::V6(ip6) => ip6,
+    };
+    libc::sockaddr_in6 {
+        sin6_family: libc::AF_INET6 as libc::sa_family_t,
+        sin6_port: addr.port().to_be(),
+        sin6_flowinfo: 0,
+        sin6_addr: libc::in6_addr { s6_addr: ip.octets() },
+        sin6_scope_id: 0,
     }
 }
 
@@ -142,6 +182,39 @@ impl Socket for UdpSocket {
             addrs[i] = unsafe { sockaddr_to_socket_addr(&names[i]) }
                 .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "Unsupported address family"))?;
         }
+        Ok(ret)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn send_batch(&mut self, messages: &[&[u8]], addrs: &[SocketAddr]) -> Result<usize, io::Error> {
+        const MAX_BATCH: usize = 32;
+        let count = messages.len().min(addrs.len()).min(MAX_BATCH);
+        if count == 0 {
+            return Ok(0);
+        }
+        // Safety: same invariants as in receive_batch; all memory outlives
+        // the syscall and the msghdr entries point at stable stack memory.
+        let mut iovecs: [libc::iovec; MAX_BATCH] = unsafe { std::mem::zeroed() };
+        let mut msgs: [libc::mmsghdr; MAX_BATCH] = unsafe { std::mem::zeroed() };
+        let mut names: [libc::sockaddr_in6; MAX_BATCH] = unsafe { std::mem::zeroed() };
+        for i in 0..count {
+            names[i] = socket_addr_to_sockaddr(addrs[i]);
+            iovecs[i] = libc::iovec { iov_base: messages[i].as_ptr() as *mut libc::c_void, iov_len: messages[i].len() };
+            msgs[i].msg_hdr.msg_name = &mut names[i] as *mut libc::sockaddr_in6 as *mut libc::c_void;
+            msgs[i].msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+            msgs[i].msg_hdr.msg_iov = &mut iovecs[i] as *mut libc::iovec;
+            msgs[i].msg_hdr.msg_iovlen = 1;
+        }
+        let ret = loop {
+            let ret = unsafe { libc::sendmmsg(self.as_raw_fd(), msgs.as_mut_ptr(), count as libc::c_uint, 0) };
+            if ret >= 0 {
+                break ret as usize;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != ErrorKind::Interrupted {
+                return Err(err);
+            }
+        };
         Ok(ret)
     }
 
@@ -319,6 +392,39 @@ mod tests {
         let count = Socket::receive_batch(&mut receiver, &mut small, &mut small_addrs).unwrap();
         assert_eq!(count, 1);
         assert_eq!(small[0].message(), b"x1");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn send_batch_udp() {
+        let receiver = std::net::UdpSocket::bind("[::1]:0").unwrap();
+        let recv_addr = receiver.local_addr().unwrap();
+        // A wildcard-bound dual-stack socket can also reach IPv4-mapped peers,
+        // a socket bound to ::1 specifically cannot
+        let mut sender = std::net::UdpSocket::bind("[::]:0").unwrap();
+        let messages: Vec<&[u8]> = vec![b"one", b"two22", b"three3333"];
+        let addrs = [recv_addr, recv_addr, recv_addr];
+        let sent = Socket::send_batch(&mut sender, &messages, &addrs).unwrap();
+        assert_eq!(sent, 3);
+        receiver.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        let mut buf = [0u8; 64];
+        let mut got = vec![];
+        for _ in 0..3 {
+            let (len, _) = receiver.recv_from(&mut buf).unwrap();
+            got.push(buf[..len].to_vec());
+        }
+        assert!(got.contains(&b"one".to_vec()));
+        assert!(got.contains(&b"two22".to_vec()));
+        assert!(got.contains(&b"three3333".to_vec()));
+        // IPv4-mapped targets must work as well
+        let receiver4 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let recv4 = receiver4.local_addr().unwrap();
+        let mapped = crate::net::mapped_addr(recv4);
+        let sent = Socket::send_batch(&mut sender, &[b"v4test"], &[mapped]).unwrap();
+        assert_eq!(sent, 1);
+        receiver4.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        let (len, _) = receiver4.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..len], b"v4test");
     }
 }
 

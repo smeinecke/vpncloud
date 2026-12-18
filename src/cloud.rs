@@ -49,6 +49,7 @@ const OWN_ADDRESS_RESET_INTERVAL: Time = 300;
 const SPACE_BEFORE: usize = 100;
 #[cfg(target_os = "linux")]
 const RECV_BATCH_SIZE: usize = 16;
+const SEND_BATCH_SIZE: usize = 16;
 
 struct PeerData {
     addrs: AddrList,
@@ -68,6 +69,74 @@ pub struct ReconnectEntry {
     timeout: u16,
     next: Time,
     final_timeout: Option<Time>,
+}
+
+/// Buffers outgoing datagrams so they can be sent in one batched syscall.
+///
+/// The stage never waits for more datagrams: the event loop flushes it
+/// whenever the kernel has no further work queued, so datagrams are only
+/// batched when the node is behind anyway.
+struct SendStage {
+    bufs: Vec<MsgBuffer>,
+    addrs: [SocketAddr; SEND_BATCH_SIZE],
+    pending: usize,
+}
+
+impl SendStage {
+    fn new() -> Self {
+        Self {
+            bufs: (0..SEND_BATCH_SIZE).map(|_| MsgBuffer::new(0)).collect(),
+            addrs: [SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0); SEND_BATCH_SIZE],
+            pending: 0,
+        }
+    }
+
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.pending >= SEND_BATCH_SIZE
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.pending == 0
+    }
+
+    /// Copies a datagram into the stage. The caller must ensure the stage
+    /// is not full.
+    #[inline]
+    fn push(&mut self, addr: SocketAddr, data: &[u8]) {
+        // HOT PATH
+        debug_assert!(!self.is_full());
+        let idx = self.pending;
+        let buf = &mut self.bufs[idx];
+        buf.clear();
+        // Truncate like a kernel socket buffer would instead of panicking
+        let len = data.len().min(buf.buffer().len());
+        buf.set_length(len);
+        buf.message_mut()[..len].copy_from_slice(&data[..len]);
+        self.addrs[idx] = addr;
+        self.pending += 1;
+    }
+
+    /// Sends all staged datagrams in a single batched syscall. Errors are
+    /// logged and the remaining datagrams are dropped, matching the previous
+    /// per-datagram best-effort behavior.
+    fn flush<S: Socket>(&mut self, socket: &mut S) {
+        if self.pending == 0 {
+            return;
+        }
+        let count = self.pending;
+        let mut msgs: SmallVec<[&[u8]; SEND_BATCH_SIZE]> = SmallVec::new();
+        for buf in self.bufs.iter().take(count) {
+            msgs.push(buf.message());
+        }
+        match socket.send_batch(&msgs, &self.addrs[..count]) {
+            Ok(sent) if sent == count => (),
+            Ok(sent) => error!("Only {} of {} batched datagrams were sent", sent, count),
+            Err(e) => error!("IOError when sending batched datagrams: {}", e),
+        }
+        self.pending = 0;
+    }
 }
 
 pub struct GenericCloud<D: Device, P: Protocol, S: Socket, TS: TimeSource> {
@@ -97,6 +166,7 @@ pub struct GenericCloud<D: Device, P: Protocol, S: Socket, TS: TimeSource> {
     traffic: TrafficStats,
     beacon_serializer: BeaconSerializer<TS>,
     broadcast_scratch: MsgBuffer,
+    send_stage: SendStage,
     _dummy_p: PhantomData<P>,
     _dummy_ts: PhantomData<TS>,
 }
@@ -162,6 +232,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             traffic: TrafficStats::default(),
             beacon_serializer: BeaconSerializer::new(beacon_key),
             broadcast_scratch: MsgBuffer::new(100),
+            send_stage: SendStage::new(),
             crypto,
             config: config.clone(),
             _dummy_p: PhantomData,
@@ -183,28 +254,57 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
     #[inline]
     fn broadcast_msg(&mut self, type_: u8, msg: &mut MsgBuffer) -> Result<(), Error> {
         debug!("Broadcasting message type {}, {:?} bytes to {} peers", type_, msg.len(), self.peers.len());
-        for (addr, peer) in &mut self.peers {
-            let addr = *addr;
+        // The addresses are collected first so that the scratch buffer and
+        // the send stage can be borrowed without an active peer borrow
+        let addrs: SmallVec<[SocketAddr; 16]> = self.peers.keys().copied().collect();
+        for addr in addrs {
             // Reuse the scratch buffer across broadcasts instead of allocating
             // a fresh zeroed 64k buffer for every broadcast message
-            let msg_data = &mut self.broadcast_scratch;
-            msg_data.set_start(msg.get_start());
-            msg_data.set_length(msg.len());
-            msg_data.message_mut().clone_from_slice(msg.message());
-            // A single failing peer must not abort the broadcast for all
-            // other peers, so errors are only logged here
-            if let Err(err) = peer.crypto.send_message(type_, msg_data) {
-                error!("Failed to encrypt broadcast for {}: {}", addr_nice(addr), err);
-                continue;
+            let peer = match self.peers.get_mut(&addr) {
+                Some(peer) => peer,
+                None => continue,
+            };
+            {
+                let msg_data = &mut self.broadcast_scratch;
+                msg_data.set_start(msg.get_start());
+                msg_data.set_length(msg.len());
+                msg_data.message_mut().clone_from_slice(msg.message());
+                // A single failing peer must not abort the broadcast for all
+                // other peers, so errors are only logged here
+                if let Err(err) = peer.crypto.send_message(type_, msg_data) {
+                    error!("Failed to encrypt broadcast for {}: {}", addr_nice(addr), err);
+                    continue;
+                }
+                self.traffic.count_out_traffic(addr, msg_data.len());
             }
-            self.traffic.count_out_traffic(addr, msg_data.len());
-            match self.socket.send(msg_data.message(), addr) {
-                Ok(written) if written == msg_data.len() => (),
-                Ok(_) => error!("Sent out truncated packet to {}", addr_nice(addr)),
-                Err(e) => error!("IOError when sending to {}: {}", addr_nice(addr), e),
+            if self.send_stage.is_full() {
+                self.send_stage.flush(&mut self.socket);
             }
+            self.send_stage.push(addr, self.broadcast_scratch.message());
         }
         Ok(())
+    }
+
+    /// Stages a datagram for sending. Staged datagrams are sent in batches
+    /// by `flush_sends`, which must run before the event loop blocks.
+    #[inline]
+    fn stage_send(&mut self, addr: SocketAddr, data: &[u8]) {
+        // HOT PATH
+        if self.send_stage.is_full() {
+            self.flush_sends();
+        }
+        self.send_stage.push(addr, data);
+    }
+
+    /// Sends all staged datagrams in a single batched syscall.
+    fn flush_sends(&mut self) {
+        self.send_stage.flush(&mut self.socket);
+    }
+
+    /// Returns whether datagrams are staged for sending
+    #[inline]
+    fn has_pending_sends(&self) -> bool {
+        !self.send_stage.is_empty()
     }
 
     #[inline]
@@ -212,11 +312,8 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
         // HOT PATH
         debug!("Sending msg with {} bytes to {}", msg.len(), addr);
         self.traffic.count_out_traffic(addr, msg.len());
-        match self.socket.send(msg.message(), addr) {
-            Ok(written) if written == msg.len() => Ok(()),
-            Ok(_) => Err(Error::Socket("Sent out truncated packet")),
-            Err(e) => Err(Error::SocketIo("IOError when sending", e)),
-        }
+        self.stage_send(addr, msg.message());
+        Ok(())
     }
 
     #[inline]
@@ -968,7 +1065,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
     /// Also, this method will call `housekeep` every second.
     pub fn run(&mut self) {
         let ctrlc = CtrlC::new();
-        let waiter = try_fail!(
+        let mut waiter = try_fail!(
             WaitImpl::new(self.socket.as_raw_fd(), self.device.as_raw_fd(), 1000),
             "Failed to setup poll: {}"
         );
@@ -979,8 +1076,13 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
         let mut batch_addrs = [SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0); RECV_BATCH_SIZE];
         let mut poll_error = false;
         self.config.call_hook("vpn_started", vec![("IFNAME", self.device.ifname())], true);
-        for evt in waiter {
+        loop {
             // HOT PATH
+            // While datagrams are staged for sending, the wait must not block:
+            // it only probes for further work. Once the kernel has no more
+            // events queued the probe times out and the staged datagrams are
+            // flushed in one batch before the loop can block again.
+            let evt = if self.has_pending_sends() { waiter.wait_timeout(0) } else { waiter.wait_timeout(1000) };
             match evt {
                 WaitResult::Error(err) => {
                     // COLD PATH
@@ -990,7 +1092,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
                     debug!("Poll wait failed: {}, retrying...", err);
                     poll_error = true;
                 }
-                WaitResult::Timeout => {}
+                WaitResult::Timeout => self.flush_sends(),
                 WaitResult::Socket => {
                     #[cfg(target_os = "linux")]
                     self.handle_socket_batch(&mut batch_buffers, &mut batch_addrs);
@@ -1011,10 +1113,12 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
                 self.next_housekeep = TS::now() + 1
             }
         }
+        self.flush_sends();
         info!("Shutting down...");
         self.config.call_hook("vpn_shutdown", vec![("IFNAME", self.device.ifname())], true);
         buffer.clear();
         self.broadcast_msg(MESSAGE_TYPE_CLOSE, &mut buffer).ok();
+        self.flush_sends();
         if let Some(ref path) = self.config.beacon_store {
             let path = Path::new(path);
             if path.exists() {
@@ -1047,6 +1151,7 @@ impl<P: Protocol> GenericCloud<MockDevice, P, MockSocket, MockTimeSource> {
     pub fn trigger_socket_event(&mut self) {
         let mut buffer = MsgBuffer::new(SPACE_BEFORE);
         self.handle_socket_event(&mut buffer);
+        self.flush_sends();
     }
 
     #[cfg(target_os = "linux")]
@@ -1054,15 +1159,24 @@ impl<P: Protocol> GenericCloud<MockDevice, P, MockSocket, MockTimeSource> {
         let mut buffers: Vec<MsgBuffer> = (0..RECV_BATCH_SIZE).map(|_| MsgBuffer::new(SPACE_BEFORE)).collect();
         let mut addrs = [SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0); RECV_BATCH_SIZE];
         self.handle_socket_batch(&mut buffers, &mut addrs);
+        self.flush_sends();
     }
 
     pub fn trigger_device_event(&mut self) {
         let mut buffer = MsgBuffer::new(SPACE_BEFORE);
         self.handle_device_event(&mut buffer);
+        self.flush_sends();
     }
 
     pub fn trigger_housekeep(&mut self) {
-        assert!(self.housekeep().is_ok())
+        assert!(self.housekeep().is_ok());
+        self.flush_sends();
+    }
+
+    /// Flushes staged datagrams into the mock socket so tests can observe
+    /// them, mirroring the flush-before-sleep of the production event loop
+    pub fn flush(&mut self) {
+        self.flush_sends();
     }
 
     pub fn is_connected(&self, addr: &SocketAddr) -> bool {

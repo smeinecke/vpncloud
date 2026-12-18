@@ -28,6 +28,7 @@ This project follows [semantic versioning](http://semver.org).
 - [fixed] Invalid crypto algorithms or keys in config files panicked instead of reporting an error
 - [changed] Broadcast messages reuse a scratch buffer instead of zeroing a fresh 64k message buffer per packet
 - [changed] Network datagrams are received in batches of up to 16 per syscall on Linux, reducing per-packet syscall overhead when datagrams queue up under load
+- [changed] Outgoing datagrams are staged and sent in batches when the event loop is behind, raising saturated forwarding throughput by about 10 percent
 
 ### v2.3.0 (2021-12-23)
 

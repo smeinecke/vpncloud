@@ -49,11 +49,11 @@ impl Drop for EpollWait {
     }
 }
 
-impl Iterator for EpollWait {
-    type Item = WaitResult;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        Some(match unsafe { libc::epoll_wait(self.poll_fd, &mut self.event, 1, self.timeout as i32) } {
+impl EpollWait {
+    /// Waits for a single event with the given timeout in milliseconds.
+    /// A timeout of 0 turns the wait into a non-blocking probe.
+    pub fn wait_timeout(&mut self, timeout: i32) -> WaitResult {
+        match unsafe { libc::epoll_wait(self.poll_fd, &mut self.event, 1, timeout) } {
             -1 => WaitResult::Error(io::Error::last_os_error()),
             0 => WaitResult::Timeout,
             1 => {
@@ -66,6 +66,14 @@ impl Iterator for EpollWait {
                 }
             }
             _ => unreachable!(),
-        })
+        }
+    }
+}
+
+impl Iterator for EpollWait {
+    type Item = WaitResult;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        Some(self.wait_timeout(self.timeout as i32))
     }
 }

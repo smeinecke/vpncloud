@@ -171,6 +171,7 @@ impl<P: Protocol> Simulator<P> {
         let node = self.nodes.get_mut(&src).unwrap();
         DebugLogger::set_node(node.get_num());
         node.connect(dst).unwrap();
+        node.flush();
         DebugLogger::set_node(0);
         let sock = node.socket();
         while let Some((dst, data)) = sock.pop_outbound() {
