@@ -1,0 +1,9 @@
+crypto_aes128 428.3
+crypto_aes256 464.4
+crypto_chacha20 1159.2
+full_tap_switch 2706.7
+full_tun_router 2171.3
+parse_ethernet 11.8
+parse_ipv4 4.2
+table_lookup_cold 20.4
+table_lookup_warm 6.4
