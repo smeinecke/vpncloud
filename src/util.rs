@@ -348,7 +348,10 @@ const BASE62: [char; 62] = [
     'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
 ];
 
+/// Encodes data as base62, preserving leading zero bytes as leading '0'
+/// characters (one per zero byte), analogous to base58 encoding.
 pub fn to_base62(data: &[u8]) -> String {
+    let leading_zeros = data.iter().take_while(|&&b| b == 0).count();
     let l = data.len();
     let mut buf = vec![0; l * 2];
     let mut buflen = 0;
@@ -357,14 +360,20 @@ pub fn to_base62(data: &[u8]) -> String {
         buflen = base62_add_mult_16(&mut buf, buflen, b % 16);
     }
     buf[0..buflen].reverse();
-    let mut result = String::with_capacity(buflen);
+    let mut result = String::with_capacity(buflen + leading_zeros);
+    for _ in 0..leading_zeros {
+        result.push('0');
+    }
     for b in &buf[0..buflen] {
         result.push(BASE62[*b as usize]);
     }
     result
 }
 
+/// Decodes base62 data, restoring leading '0' characters as leading zero
+/// bytes (one per character), analogous to base58 decoding.
 pub fn from_base62(data: &str) -> Result<Vec<u8>, char> {
+    let leading_zeros = data.chars().take_while(|&c| c == '0').count();
     let mut buf = Vec::with_capacity(data.len() / 2 + data.len() / 4);
     for c in data.chars() {
         let mut val = match c {
@@ -383,7 +392,10 @@ pub fn from_base62(data: &str) -> Result<Vec<u8>, char> {
         }
     }
     buf.reverse();
-    Ok(buf)
+    let mut result = Vec::with_capacity(buf.len() + leading_zeros);
+    result.extend_from_slice(&vec![0; leading_zeros]);
+    result.extend_from_slice(&buf);
+    Ok(result)
 }
 
 #[derive(Default)]
@@ -427,14 +439,38 @@ pub fn run_cmd(mut cmd: Command) {
 
 #[test]
 fn base62() {
-    assert_eq!("", to_base62(&[0]));
+    assert_eq!("0", to_base62(&[0]));
     assert_eq!("z", to_base62(&[61]));
     assert_eq!("10", to_base62(&[62]));
     assert_eq!("48", to_base62(&[1, 0]));
     assert_eq!("1Xp7Ke", to_base62(b"Test"));
     assert!(from_base62("").unwrap().is_empty());
+    assert_eq!(vec![0], from_base62("0").unwrap());
     assert_eq!(vec![61], from_base62("z").unwrap());
     assert_eq!(vec![62], from_base62("10").unwrap());
     assert_eq!(vec![1, 0], from_base62("48").unwrap());
     assert_eq!(b"Test".to_vec(), from_base62("1Xp7Ke").unwrap());
+}
+
+#[test]
+fn base62_leading_zeros() {
+    // Data with leading zero bytes must round-trip; previously the leading
+    // zeros were lost because the data was treated as a bare number.
+    assert_eq!("", to_base62(&[]));
+    assert_eq!("00", to_base62(&[0, 0]));
+    assert_eq!("0z", to_base62(&[0, 61]));
+    assert_eq!("001Xp7Ke", to_base62(&[0, 0, b'T', b'e', b's', b't']));
+    assert_eq!(vec![0, 0], from_base62("00").unwrap());
+    assert_eq!(vec![0, 61], from_base62("0z").unwrap());
+    assert_eq!(vec![0, 0, b'T', b'e', b's', b't'], from_base62("001Xp7Ke").unwrap());
+    // Round-trip various leading-zero patterns
+    for data in &[vec![0u8], vec![0, 5], vec![0, 0, 0, 1, 2, 3], vec![1, 2, 3], vec![0u8; 32]] {
+        assert_eq!(*data, from_base62(&to_base62(data)).unwrap());
+    }
+    // A 32-byte key with a leading zero must keep its length
+    let mut key = vec![0u8];
+    key.extend_from_slice(&[7u8; 31]);
+    let decoded = from_base62(&to_base62(&key)).unwrap();
+    assert_eq!(32, decoded.len());
+    assert_eq!(key, decoded);
 }
