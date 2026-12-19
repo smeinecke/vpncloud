@@ -102,6 +102,13 @@ vpncloud - Peer-to-peer VPN
   information periodically to keep connections alive. This setting overrides
   how often this will happen. [default: *peer-timeout/2-60*]
 
+*--socket-buffer-size <bytes>*::
+  Set the UDP socket receive and send buffer size in bytes instead of the
+  kernel default. Larger buffers help forwarding nodes absorb traffic
+  bursts. The kernel may clamp the value to *net.core.rmem_max* and
+  *net.core.wmem_max*; raise those sysctls to allow bigger buffers. The
+  effective size is logged at startup.
+
 *--switch-timeout <secs>*::
   Switch table entry timeout in seconds. This parameter is only used in switch
   mode. Addresses that have not been seen for the given period of time  will
@@ -364,6 +371,10 @@ detailed descriptions of the options.
 *listen*:: The address on which to listen for data. Same as *--listen*
 *peers*:: A list of addresses to connect to. See *--connect*
 *peer_timeout*:: Peer timeout in seconds. Same as *--peer-timeout*
+
+*socket_buffer_size*:: UDP socket buffer size in bytes. Same as
+*--socket-buffer-size*
+
 *keepalive*:: Periodically send message to keep connections alive. Same as *--keepalive*
 *beacon*:: A key-value map with beacon settings
   *store*::: Path or command to store beacons. Same as *--beacon-store*

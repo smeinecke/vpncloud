@@ -32,6 +32,47 @@ pub fn is_loopback_ip(ip: &IpAddr) -> bool {
     }
 }
 
+/// Sets SO_RCVBUF and SO_SNDBUF on a UDP socket. Returns the effective
+/// sizes as reported by the kernel - the kernel doubles the requested
+/// value internally and clamps to net.core.rmem_max/wmem_max, so the
+/// effective values can differ from the request.
+pub fn set_udp_buffer_size(socket: &UdpSocket, size: usize) -> io::Result<(usize, usize)> {
+    let val = size.min(libc::c_int::MAX as usize) as libc::c_int;
+    for opt in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+        if unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                opt,
+                &val as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let mut out = [0usize; 2];
+    for (i, opt) in [libc::SO_RCVBUF, libc::SO_SNDBUF].iter().enumerate() {
+        let mut val: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                *opt,
+                &mut val as *mut libc::c_int as *mut libc::c_void,
+                &mut len,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        out[i] = val.max(0) as usize;
+    }
+    Ok((out[0], out[1]))
+}
+
 pub fn get_ip() -> io::Result<IpAddr> {
     // Prefer IPv4, but fall back for IPv6-only hosts (#309/#33).
     // The UDP connect trick needs no answer from the target, only a route.

@@ -55,7 +55,7 @@ use crate::{
     config::{Args, Command, Config, DEFAULT_PORT},
     crypto::Crypto,
     device::{Device, TunTapDevice, Type},
-    net::Socket,
+    net::{set_udp_buffer_size, Socket},
     oldconfig::OldConfigFile,
     payload::Protocol,
     util::{
@@ -378,6 +378,13 @@ fn main() {
         return;
     }
     let socket = try_fail!(UdpSocket::listen(&config.listen), "Failed to open socket {}: {}", config.listen);
+    if let Some(size) = config.socket_buffer_size {
+        let (rcv, snd) = try_fail!(set_udp_buffer_size(&socket, size), "Failed to set socket buffer size {}: {}", size);
+        info!("Socket buffers: requested {} bytes, effective recv={} send={}", size, rcv, snd);
+        if rcv < size || snd < size {
+            warn!("Socket buffer size clamped by the kernel - raise net.core.rmem_max/wmem_max to get the requested size");
+        }
+    }
     match config.device_type {
         Type::Tap => run::<payload::Frame, _>(config, socket),
         Type::Tun => run::<payload::Packet, _>(config, socket),

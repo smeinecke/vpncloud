@@ -4,6 +4,8 @@ This project follows [semantic versioning](http://semver.org).
 
 ### UNRELEASED
 
+- [added] `socket-buffer-size` option (`--socket-buffer-size` / `socket_buffer_size` in the config file) to raise the UDP receive/send buffers above the kernel default - helps forwarding nodes absorb bursts; the effective size is logged and clamped values produce a warning (#39)
+
 - [fixed] Prefer the most recently refreshed claim when equal-length claims compete, and drop competing cached resolutions when new claims arrive - a restarted node's fresh claim now wins immediately instead of blackholing traffic until the dead endpoint's 300s timeout (#37)
 - [fixed] Gossip node info at the next housekeep tick when a peer connects instead of waiting for the periodic interval - mesh propagation after a join is now seconds per hop (#37)
 

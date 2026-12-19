@@ -119,6 +119,7 @@ impl OldConfigFile {
             peers: self.peers,
             pid_file: self.pid_file,
             port_forwarding: self.port_forwarding,
+            socket_buffer_size: None,
             stats_file: self.stats_file,
             statsd: Some(ConfigFileStatsd { prefix: self.statsd_prefix, server: self.statsd_server }),
             switch_timeout: self.dst_timeout,

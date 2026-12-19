@@ -23,6 +23,7 @@ pub struct Config {
     pub ip: Option<String>,
     pub advertise_addresses: Vec<String>,
     pub ifup: Option<String>,
+    pub socket_buffer_size: Option<usize>,
     pub ifdown: Option<String>,
 
     pub crypto: CryptoConfig,
@@ -61,6 +62,7 @@ impl Default for Config {
             fix_rp_filter: false,
             ip: None,
             advertise_addresses: vec![],
+            socket_buffer_size: None,
             ifup: None,
             ifdown: None,
             crypto: CryptoConfig::default(),
@@ -133,6 +135,9 @@ impl Config {
         }
         if let Some(val) = file.keepalive {
             self.keepalive = Some(val);
+        }
+        if let Some(val) = file.socket_buffer_size {
+            self.socket_buffer_size = Some(val);
         }
         if let Some(beacon) = file.beacon {
             if let Some(val) = beacon.store {
@@ -240,6 +245,9 @@ impl Config {
         if let Some(val) = args.keepalive {
             self.keepalive = Some(val);
         }
+        if let Some(val) = args.socket_buffer_size {
+            self.socket_buffer_size = Some(val);
+        }
         if let Some(val) = args.beacon_store {
             self.beacon_store = Some(val);
         }
@@ -336,6 +344,7 @@ impl Config {
             ip: self.ip,
             advertise_addresses: Some(self.advertise_addresses),
             keepalive: self.keepalive,
+            socket_buffer_size: self.socket_buffer_size,
             listen: Some(self.listen),
             mode: Some(self.mode),
             peer_timeout: Some(self.peer_timeout),
@@ -439,6 +448,11 @@ pub struct Args {
     /// Set the MTU on the virtual device instead of deriving it from the default interface
     #[arg(long)]
     pub mtu: Option<usize>,
+
+    /// Set the UDP socket buffer size in bytes instead of the kernel default; the kernel may
+    /// clamp it to net.core.rmem_max/wmem_max
+    #[arg(long)]
+    pub socket_buffer_size: Option<usize>,
 
     /// The port number (or ip:port) on which to listen for data
     #[arg(short, long)]
@@ -641,6 +655,7 @@ pub struct ConfigFile {
     pub peers: Option<Vec<String>>,
     pub peer_timeout: Option<Duration>,
     pub keepalive: Option<Duration>,
+    pub socket_buffer_size: Option<usize>,
 
     pub beacon: Option<ConfigFileBeacon>,
     pub mode: Option<Mode>,
@@ -712,6 +727,7 @@ statsd:
             peers: Some(vec!["remote.machine.foo:3210".to_string(), "remote.machine.bar:3210".to_string()]),
             peer_timeout: Some(600),
             keepalive: Some(840),
+            socket_buffer_size: None,
             beacon: Some(ConfigFileBeacon {
                 store: Some("/run/vpncloud.beacon.out".to_string()),
                 load: Some("/run/vpncloud.beacon.in".to_string()),
@@ -772,6 +788,7 @@ fn config_merge() {
         peers: Some(vec!["remote.machine.foo:3210".to_string(), "remote.machine.bar:3210".to_string()]),
         peer_timeout: Some(600),
         keepalive: Some(840),
+            socket_buffer_size: None,
         beacon: Some(ConfigFileBeacon {
             store: Some("/run/vpncloud.beacon.out".to_string()),
             load: Some("/run/vpncloud.beacon.in".to_string()),
@@ -802,6 +819,7 @@ fn config_merge() {
             device_path: None,
             ip: None,
             advertise_addresses: vec![],
+            socket_buffer_size: None,
             ifup: Some("ifconfig $IFNAME 10.0.1.1/16 mtu 1400 up".to_string()),
             ifdown: Some("true".to_string()),
             listen: "3210".to_string(),
@@ -863,6 +881,7 @@ fn config_merge() {
             fix_rp_filter: false,
             ip: None,
             advertise_addresses: vec![],
+            socket_buffer_size: None,
 
             ifup: Some("ifconfig $IFNAME 10.0.1.2/16 mtu 1400 up".to_string()),
             ifdown: Some("ifconfig $IFNAME down".to_string()),
