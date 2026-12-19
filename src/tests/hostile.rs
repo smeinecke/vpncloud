@@ -88,6 +88,29 @@ fn replayed_payload_not_delivered_twice() {
 }
 
 #[test]
+fn loopback_source_dropped() {
+    let config = Config::default();
+    let mut sim = TapSimulator::new();
+    let node1 = sim.add_node(false, &config);
+    let node2 = sim.add_node(false, &config);
+
+    // Capture a real init message, then replay it from loopback sources
+    sim.connect(node2, node1);
+    let (_, _, init) = sim.peek_message().unwrap();
+    sim.drop_message();
+
+    for lo in ["127.0.0.1:3210", "127.0.0.2:3210", "[::1]:3210", "[::ffff:127.0.0.1]:3210"] {
+        sim.inject_message(lo.parse().unwrap(), node1, init.clone());
+    }
+    sim.simulate_all_messages();
+
+    // The packets are dropped before any handshake state is created, so
+    // no reply was generated for any of them
+    assert!(!sim.is_connected(node1, node2));
+    assert_eq!(0, sim.message_count());
+}
+
+#[test]
 fn duplicated_init_still_connects() {
     let config = Config::default();
     let mut sim = TapSimulator::new();

@@ -21,6 +21,17 @@ pub fn mapped_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
+/// Returns true for loopback addresses: all of 127.0.0.0/8, ::1, and
+/// their IPv4-mapped IPv6 forms.
+pub fn is_loopback_ip(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().map(|v4| v4.is_loopback()).unwrap_or(false)
+        }
+    }
+}
+
 pub fn get_ip() -> io::Result<IpAddr> {
     // Prefer IPv4, but fall back for IPv6-only hosts (#309/#33).
     // The UDP connect trick needs no answer from the target, only a route.
@@ -440,6 +451,16 @@ mod tests {
         receiver4.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
         let (len, _) = receiver4.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..len], b"v4test");
+    }
+
+    #[test]
+    fn loopback_detection() {
+        for ip in ["127.0.0.1", "127.0.0.2", "127.255.255.255", "::1", "::ffff:127.0.0.1"] {
+            assert!(is_loopback_ip(&ip.parse().unwrap()), "{} should be loopback", ip);
+        }
+        for ip in ["192.168.0.1", "8.8.8.8", "fd00::1", "::ffff:192.168.0.1", "::"] {
+            assert!(!is_loopback_ip(&ip.parse().unwrap()), "{} should not be loopback", ip);
+        }
     }
 
     /// Prints the detected address so namespace runs can check the IPv4

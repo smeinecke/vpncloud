@@ -213,6 +213,12 @@ impl<P: Protocol> Simulator<P> {
         self.messages.pop_front();
     }
 
+    /// Returns a clone of the next queued message without consuming it.
+    #[allow(dead_code)]
+    pub fn peek_message(&mut self) -> Option<(SocketAddr, SocketAddr, Vec<u8>)> {
+        self.messages.front().cloned()
+    }
+
     /// Flips a bit in the middle of the next queued message, simulating
     /// corrupted or tampered traffic on the wire.
     #[allow(dead_code)]
