@@ -12,8 +12,17 @@ VERSION=$(grep -e '^version =' Cargo.toml | sed -e 's/version = "\(.*\)"/\1/')
 
 ln -s asm-generic/ /usr/include/asm 2>/dev/null || true
 
-curl https://sh.rustup.rs -sSf | sh -s -- -y --default-toolchain ${TOOLCHAIN}
-source $HOME/.cargo/env
+# Keep the rustup toolchain, cargo registry and installed tools inside the
+# mounted workspace so CI can cache them across runs.
+export RUSTUP_HOME="$PWD/.cache/rustup"
+export CARGO_HOME="$PWD/.cache/cargo"
+export PATH="$CARGO_HOME/bin:$PATH"
+
+if [ ! -x "$CARGO_HOME/bin/cargo" ]; then
+  curl https://sh.rustup.rs -sSf | sh -s -- -y --default-toolchain ${TOOLCHAIN} --profile minimal
+fi
+rustup toolchain install ${TOOLCHAIN} --profile minimal
+rustup default ${TOOLCHAIN}
 
 rustup target add x86_64-unknown-linux-musl
 rustup target add i686-unknown-linux-musl
