@@ -4,14 +4,13 @@ Architecture: armel
 Homepage: https://vpncloud.ddswd.de
 Maintainer: Dennis Schwerdel <schwerdel@googlemail.com>
 Installed-Size: 1212
-Depends: 
 Priority: optional
 Section: net
 Filename: pool/main/v/vpncloud/vpncloud_2.4.0-1~stretch_armel.deb
-Size: 1176530
-SHA256: bc26e7d446f72d7e7a77084380bac4e34e8878ee471ad4540880500f8722e26c
-SHA1: 0820cd7ffaabb0c44ee93ccc28e219379d2fc1ee
-MD5sum: 26c6465b61210ca261457a720b154cfc
+Size: 1177524
+SHA256: e38a9225ff15ecc53f3635665b9acd5538c9e1ec5bc4df3f476ac796e2418617
+SHA1: 3bb51e0a40862b90b09e438615fa5edd64e5e775
+MD5sum: 180c79842e8eff3d484c981d25af60fd
 Description: Peer-to-peer VPN
  VpnCloud is a high performance peer-to-peer mesh VPN over UDP supporting strong
  encryption,

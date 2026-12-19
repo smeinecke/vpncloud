@@ -4,14 +4,13 @@ Architecture: arm64
 Homepage: https://vpncloud.ddswd.de
 Maintainer: Dennis Schwerdel <schwerdel@googlemail.com>
 Installed-Size: 1200
-Depends: 
 Priority: optional
 Section: net
 Filename: pool/main/v/vpncloud/vpncloud_2.4.0-1~stretch_arm64.deb
-Size: 1165800
-SHA256: 69fe08f78b675f6f66154d9feb6f441411fb9b0620c475c4edaba1382af70d27
-SHA1: 5c8cd11f1f861e753fd27778dca79f9875cab208
-MD5sum: 137ce8752cdb99a8cba0469c22628e71
+Size: 1166600
+SHA256: d4c7fa55332de7f8069f27316645fcf7cc2e20615f849606e9786710f00eb55b
+SHA1: 1da6855165003080be67efc9adad5d76bae0e730
+MD5sum: 90ee2c47fb0619951a8a08317a1f050b
 Description: Peer-to-peer VPN
  VpnCloud is a high performance peer-to-peer mesh VPN over UDP supporting strong
  encryption,
