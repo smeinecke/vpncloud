@@ -69,7 +69,14 @@ fn serve_proxy_connection(stream: TcpStream) -> Result<(), io::Error> {
                 match msg {
                     Message::Binary(data) => {
                         let dst = read_addr(Cursor::new(&data))?;
-                        udpsocket.send_to(&data[18..], dst)?;
+                        // Send errors are per-destination and non-fatal: clients
+                        // can carry gossip-learned addresses that are unreachable
+                        // or firewalled on this host (e.g. RFC1918 output drops).
+                        // Drop the datagram like the data plane does instead of
+                        // tearing down the whole ws connection.
+                        if let Err(err) = udpsocket.send_to(&data[18..], dst) {
+                            error!("Failed to forward {} bytes to {} for {}: {}", data.len() - 18, dst, peer, err);
+                        }
                     }
                     Message::Close(_) => return Ok(()),
                     _ => {}
