@@ -32,7 +32,7 @@ smallvec = "1.7"
 dialoguer = { version = "0.12", optional = true }
 tungstenite = { version = "0.30", optional = true }
 url = { version = "2.2", optional = true }
-igd = { version = "0.12", optional = true }
+igd-next = { version = "0.17", optional = true }
 ahash = "0.8.12"
 
 
@@ -43,7 +43,7 @@ iai = "0.1"
 
 [features]
 default = ["nat", "websocket", "wizard"]
-nat = ["igd"]
+nat = ["igd-next"]
 websocket = ["tungstenite", "url"]
 wizard = ["dialoguer"]
 installer = []
