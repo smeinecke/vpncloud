@@ -148,6 +148,7 @@ pub struct GenericCloud<D: Device, P: Protocol, S: Socket, TS: TimeSource> {
     reconnect_peers: SmallVec<[ReconnectEntry; 3]>,
     own_addresses: AddrList,
     pending_inits: HashMap<SocketAddr, PeerCrypto<NodeInfo>, Hash>,
+    init_fail_log: HashMap<SocketAddr, Time, Hash>,
     table: ClaimTable<TS>,
     socket: S,
     device: D,
@@ -214,6 +215,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             learning,
             broadcast,
             pending_inits: HashMap::default(),
+            init_fail_log: HashMap::default(),
             reconnect_peers: SmallVec::new(),
             own_addresses: SmallVec::new(),
             peer_timeout_publish: min(config.peer_timeout, u16::MAX as Duration) as u16,
@@ -544,6 +546,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             self.connect_sock(addr)?; // Try to reconnect
         }
         self.table.housekeep();
+        self.init_fail_log.retain(|_, t| now - *t < 300);
         self.crypto_housekeep()?;
         // Periodically extend the port-forwarding
         if let Some(ref mut pfw) = self.port_forwarding {
@@ -1006,7 +1009,17 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             Err(e @ Error::CryptoInitFatal(_)) => {
                 // COLD PATH
                 debug!("Fatal crypto init error from {}: {}", src, e);
-                info!("Closing pending connection to {} due to error in crypto init", addr_nice(src));
+                // A peer retrying a fatally failing init would flood the log
+                // once per datagram; log at info level at most once a minute
+                // per source and demote repeats to debug.
+                let now = TS::now();
+                let logged = self.init_fail_log.get(&src).is_some_and(|&t| now - t < 60);
+                if logged {
+                    debug!("Closing pending connection to {} due to error in crypto init", addr_nice(src));
+                } else {
+                    info!("Closing pending connection to {} due to error in crypto init", addr_nice(src));
+                    self.init_fail_log.insert(src, now);
+                }
                 self.pending_inits.remove(&src);
                 self.config.call_hook(
                     "peer_disconnected",
