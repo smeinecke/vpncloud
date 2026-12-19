@@ -46,6 +46,9 @@ const MAX_RECONNECT_INTERVAL: u16 = 3600;
 const RESOLVE_INTERVAL: Time = 300;
 pub const STATS_INTERVAL: Time = 60;
 const OWN_ADDRESS_RESET_INTERVAL: Time = 30;
+/// Peer-learned own addresses stay published for this long without being
+/// re-confirmed by gossip, then expire.
+const LEARNED_ADDRESS_TTL: Time = 600;
 const SPACE_BEFORE: usize = 100;
 #[cfg(target_os = "linux")]
 const RECV_BATCH_SIZE: usize = 16;
@@ -147,6 +150,7 @@ pub struct GenericCloud<D: Device, P: Protocol, S: Socket, TS: TimeSource> {
     peers: HashMap<SocketAddr, PeerData, Hash>,
     reconnect_peers: SmallVec<[ReconnectEntry; 3]>,
     own_addresses: AddrList,
+    learned_addresses: HashMap<SocketAddr, Time, Hash>,
     pending_inits: HashMap<SocketAddr, PeerCrypto<NodeInfo>, Hash>,
     init_fail_log: HashMap<SocketAddr, Time, Hash>,
     table: ClaimTable<TS>,
@@ -218,6 +222,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             init_fail_log: HashMap::default(),
             reconnect_peers: SmallVec::new(),
             own_addresses: SmallVec::new(),
+            learned_addresses: HashMap::default(),
             peer_timeout_publish: min(config.peer_timeout, u16::MAX as Duration) as u16,
             table: ClaimTable::new(config.switch_timeout as Duration, config.peer_timeout as Duration),
             socket,
@@ -359,9 +364,12 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
 
     pub fn reset_own_addresses(&mut self) -> io::Result<()> {
         // Rebuild the detected part but keep peer-learned addresses so that
-        // periodic resets do not oscillate the published set.
+        // periodic resets do not oscillate the published set. Learned
+        // addresses expire: stale entries must not be published forever.
+        let now = TS::now();
+        self.learned_addresses.retain(|_, t| now - *t < LEARNED_ADDRESS_TTL);
         let mut addrs = self.detect_own_addresses()?;
-        for addr in &self.own_addresses {
+        for addr in self.learned_addresses.keys() {
             if !addrs.contains(addr) {
                 addrs.push(*addr);
             }
@@ -848,6 +856,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
                 if self.node_id == node_id {
                     // Check addresses and add addresses that we don't know to own addresses
                     for addr in &peer.addrs {
+                        self.learned_addresses.insert(*addr, TS::now());
                         if !self.own_addresses.contains(addr) {
                             self.own_addresses.push(*addr)
                         }
@@ -1245,6 +1254,14 @@ impl<P: Protocol> GenericCloud<MockDevice, P, MockSocket, MockTimeSource> {
 
     pub fn own_addresses(&self) -> &[SocketAddr] {
         &self.own_addresses
+    }
+
+    /// Adopts a peer-learned address like the gossip echo in connect_to_peers.
+    pub fn learn_address(&mut self, addr: SocketAddr) {
+        self.learned_addresses.insert(addr, MockTimeSource::now());
+        if !self.own_addresses.contains(&addr) {
+            self.own_addresses.push(addr);
+        }
     }
 
     pub fn get_num(&self) -> usize {

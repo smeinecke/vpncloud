@@ -4,6 +4,12 @@ This project follows [semantic versioning](http://semver.org).
 
 ### UNRELEASED
 
+- [fixed] Expire peer-learned own addresses after 10 minutes without gossip re-confirmation - they previously accumulated forever once adopted, including forged entries injected by any mesh participant
+- [fixed] Bound the websocket write buffer to 1 MiB and tail-drop datagrams beyond it - a stalled proxy connection previously queued outbound traffic in memory without limit until the TCP timeout or the service memory cap killed the daemon
+- [fixed] Drop malformed websocket datagrams instead of erroring the receive path - one corrupt frame no longer kills the daemon on non-Linux platforms, and a broken proxy can no longer flood the error log
+- [fixed] Enable TCP keepalive (30s/10s/3 probes) on websocket connections - a silently dead proxy host (no FIN/RST) is now detected in about a minute instead of the multi-minute TCP retransmission timeout
+- [fixed] Daemonize with a readiness pipe: the original process exits only after the daemon child wrote its pid file, and exits nonzero if the child fails during startup - `Type=forking` service managers no longer race the pid file or miss startup failures
+
 - [fixed] Exit with non-zero status when the websocket proxy connection is lost instead of stalling as a CLOSE-WAIT zombie - a supervisor with `Restart=on-failure` (shipped in `vpncloud@.service`) reconnects with a fresh handshake. The websocket socket is now nonblocking so control frames can no longer stall the event loop (#36)
 - [fixed] Rate-limit "Closing pending connection" log messages to once per minute per peer - a peer spamming failed crypto inits previously flooded the log (upstream issue dswd/vpncloud#313)
 - [fixed] `get_ip()` now falls back to IPv6 when the host has no IPv4 route, instead of failing (upstream issue dswd/vpncloud#309)

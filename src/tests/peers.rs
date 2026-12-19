@@ -134,6 +134,32 @@ fn short_peer_timeout_housekeep() {
 }
 
 #[test]
+fn learned_addresses_expire() {
+    let config = Config::default();
+    let mut sim = TapSimulator::new();
+    let node1 = sim.add_node(false, &config);
+    let node2 = sim.add_node(false, &config);
+
+    sim.connect(node1, node2);
+    sim.simulate_all_messages();
+
+    let learned: std::net::SocketAddr = "[2001:db8::99]:3210".parse().unwrap();
+    sim.get_node(node1).learn_address(learned);
+
+    // Freshly learned addresses survive re-detection
+    sim.simulate_time(30);
+    sim.set_time(31);
+    sim.trigger_node_housekeep(node1);
+    assert!(sim.get_node(node1).own_addresses().contains(&learned));
+
+    // Stale entries expire and their removal is published like any change
+    sim.set_time(661);
+    sim.trigger_node_housekeep(node1);
+    assert!(!sim.get_node(node1).own_addresses().contains(&learned));
+    assert!(sim.message_count() >= 1, "expiry did not publish an update");
+}
+
+#[test]
 fn republish_on_address_change() {
     let config = Config::default();
     let mut sim = TapSimulator::new();

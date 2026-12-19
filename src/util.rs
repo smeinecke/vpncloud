@@ -9,7 +9,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Seek, SeekFrom, Write},
     net::{Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket},
-    os::unix::io::AsRawFd,
+    os::unix::io::{AsRawFd, RawFd},
     path::Path,
     sync::atomic::{AtomicIsize, Ordering},
 };
@@ -205,11 +205,98 @@ macro_rules! try_fail {
     } );
 }
 
-/// Detaches the process via `libc::daemon`: forks, calls setsid, changes the
-/// working directory to `/` and redirects stdio to `/dev/null`. The parent
-/// process exits inside libc, so this only returns in the daemon child.
-pub fn unix_daemonize() -> io::Result<()> {
-    if unsafe { libc::daemon(0, 0) } != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+/// The daemon child's end of the readiness pipe. `notify()` releases the
+/// original parent process to exit successfully. If the child dies or exits
+/// before notifying, the parent observes EOF and exits nonzero instead, so
+/// startup failures are visible to the caller (and to systemd).
+pub struct DaemonNotify {
+    fd: RawFd,
+}
+
+impl DaemonNotify {
+    pub fn notify(mut self) {
+        unsafe {
+            let byte = 1u8;
+            libc::write(self.fd, &byte as *const u8 as *const libc::c_void, 1);
+            libc::close(self.fd);
+        }
+        self.fd = -1;
+    }
+}
+
+impl Drop for DaemonNotify {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            unsafe { libc::close(self.fd) };
+        }
+    }
+}
+
+/// Detaches the process: forks, calls setsid in the child, changes the
+/// working directory to `/` and redirects stdio to `/dev/null` - the same
+/// contract as `libc::daemon(0, 0)` plus a readiness pipe. The original
+/// parent blocks until the child calls `DaemonNotify::notify` and then exits
+/// zero, so service managers using `Type=forking` only continue once the
+/// daemon initialized (and wrote its pid file). If the child dies before
+/// notifying, the parent exits nonzero.
+pub fn unix_daemonize() -> io::Result<DaemonNotify> {
+    let mut pipe = [0i32; 2];
+    if unsafe { libc::pipe(pipe.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // CLOEXEC both ends so hook scripts never inherit (and hold) them
+    for fd in pipe {
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    match unsafe { libc::fork() } {
+        -1 => {
+            unsafe {
+                libc::close(pipe[0]);
+                libc::close(pipe[1]);
+            }
+            Err(io::Error::last_os_error())
+        }
+        0 => {
+            // Daemon child
+            unsafe { libc::close(pipe[0]) };
+            if unsafe { libc::setsid() } == -1 {
+                std::process::exit(1);
+            }
+            if unsafe { libc::chdir(b"/\0".as_ptr() as *const libc::c_char) } != 0 {
+                std::process::exit(1);
+            }
+            let nullfd = unsafe { libc::open(b"/dev/null\0".as_ptr() as *const libc::c_char, libc::O_RDWR) };
+            if nullfd < 0 {
+                std::process::exit(1);
+            }
+            unsafe {
+                libc::dup2(nullfd, 0);
+                libc::dup2(nullfd, 1);
+                libc::dup2(nullfd, 2);
+                if nullfd > 2 {
+                    libc::close(nullfd);
+                }
+            }
+            Ok(DaemonNotify { fd: pipe[1] })
+        }
+        _pid => {
+            // Original parent: wait for readiness or failure, then exit.
+            unsafe { libc::close(pipe[1]) };
+            let mut byte = 0u8;
+            let rc = loop {
+                let rc = unsafe { libc::read(pipe[0], &mut byte as *mut u8 as *mut libc::c_void, 1) };
+                if rc >= 0 {
+                    break rc;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    break -1;
+                }
+            };
+            unsafe { libc::close(pipe[0]) };
+            std::process::exit(if rc == 1 { 0 } else { 1 });
+        }
+    }
 }
 
 /// Opens `path` without truncating it and takes an exclusive flock on it,

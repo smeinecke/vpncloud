@@ -225,6 +225,7 @@ fn run<P: Protocol, S: Socket>(config: Config, socket: S) {
     }
     // Holds the locked pid file open for the daemon's lifetime
     let mut pid_file_guard = None;
+    let mut daemon_notify = None;
     if config.daemonize {
         info!("Running process as daemon");
         // Create and lock the pid file before detaching so that a conflict
@@ -232,8 +233,8 @@ fn run<P: Protocol, S: Socket>(config: Config, socket: S) {
         pid_file_guard = config.pid_file.as_ref().map(|path| {
             try_fail!(create_pid_file(Path::new(path)), "Failed to create pid file {}: {}", path)
         });
-        try_fail!(unix_daemonize(), "Failed to daemonize: {}");
-        // libc::daemon does not set a umask; keep the daemonize crate's default
+        daemon_notify = Some(try_fail!(unix_daemonize(), "Failed to daemonize: {}"));
+        // unix_daemonize does not set a umask; keep the daemonize crate's default
         unsafe { libc::umask(0o027) };
         if let Some(file) = &pid_file_guard {
             if config.user.is_some() || config.group.is_some() {
@@ -263,6 +264,11 @@ fn run<P: Protocol, S: Socket>(config: Config, socket: S) {
     }
     if let Some(file) = &pid_file_guard {
         try_fail!(write_pid_file(file), "Failed to write pid file: {}");
+    }
+    // The pid file is now valid and privileges are dropped: release the
+    // original parent so Type=forking service managers see a ready daemon.
+    if let Some(notify) = daemon_notify {
+        notify.notify();
     }
     cloud.run();
     if let Some(script) = config.ifdown {

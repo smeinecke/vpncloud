@@ -16,7 +16,7 @@ use std::{
     os::unix::io::{AsRawFd, RawFd},
     thread::spawn,
 };
-use tungstenite::{connect, protocol::WebSocket, Message, accept, stream::{MaybeTlsStream, NoDelay}};
+use tungstenite::{client::connect_with_config, protocol::{WebSocket, WebSocketConfig}, Message, accept, stream::{MaybeTlsStream, NoDelay}};
 use url::Url;
 
 macro_rules! io_error {
@@ -52,6 +52,7 @@ fn serve_proxy_connection(stream: TcpStream) -> Result<(), io::Error> {
     let peer = stream.peer_addr()?;
     info!("WS client {} connected", peer);
     stream.set_nodelay(true)?;
+    set_tcp_keepalive(stream.as_raw_fd());
     let mut websocket = io_error!(accept(stream), "Failed to initialize websocket with {}: {}", peer)?;
     let udpsocket = UdpSocket::bind("[::]:0")?;
     let mut msg = Vec::with_capacity(18);
@@ -119,9 +120,52 @@ pub fn run_proxy(listen: &str) -> Result<(), io::Error> {
 /// similar to a kernel UDP receive queue. Frames beyond this are dropped.
 const MAX_INFLIGHT: usize = 128;
 
+/// Upper bound of tungstenite's outbound write buffer. Datagrams beyond this
+/// are dropped like in a full kernel queue instead of growing memory without
+/// bound when the underlying stream stalls.
+const MAX_WRITE_BUFFER: usize = 1024 * 1024;
+
+fn set_nonblocking(fd: RawFd) -> Result<(), io::Error> {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Enables TCP keepalive so that a silently dead connection (no FIN/RST,
+/// e.g. network partition or crashed proxy host) is detected in about a
+/// minute instead of whenever the TCP retransmission timeout fires.
+#[cfg(target_os = "linux")]
+fn set_tcp_keepalive(fd: RawFd) {
+    fn opt(fd: RawFd, level: libc::c_int, name: libc::c_int, val: libc::c_int) {
+        let rc = unsafe {
+            libc::setsockopt(
+                fd, level, name,
+                &val as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            warn!("Failed to set socket option {}: {}", name, io::Error::last_os_error());
+        }
+    }
+    opt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
+    opt(fd, libc::IPPROTO_TCP as libc::c_int, libc::TCP_KEEPIDLE, 30);
+    opt(fd, libc::IPPROTO_TCP as libc::c_int, libc::TCP_KEEPINTVL, 10);
+    opt(fd, libc::IPPROTO_TCP as libc::c_int, libc::TCP_KEEPCNT, 3);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_tcp_keepalive(_fd: RawFd) {}
+
+
 pub struct ProxyConnection {
     addr: SocketAddr,
     socket: WebSocket<MaybeTlsStream<TcpStream>>,
+    fd: RawFd,
     dead: Option<io::Error>,
     inflight: VecDeque<(SocketAddr, Vec<u8>)>,
 }
@@ -181,25 +225,29 @@ impl ProxyConnection {
     }
 
     /// Splits a raw websocket datagram into source address and payload.
-    /// Malformed frames are a per-datagram error, not a dead stream.
+    /// Malformed frames are a per-datagram error, not a dead stream; the
+    /// caller drops them.
     fn parse_datagram(data: &[u8]) -> Result<(SocketAddr, &[u8]), io::Error> {
         let addr = read_addr(Cursor::new(data))?;
         Ok((addr, &data[18..]))
     }
 
     /// Drains all complete websocket messages into the inflight queue.
-    /// Control frames are handled and skipped. Errors that are not a
-    /// `WouldBlock` propagate: stream-level failures are already latched by
-    /// `read_datagram`, malformed datagrams abort the drain only.
+    /// Control frames are handled and skipped, malformed datagrams are
+    /// dropped like corrupted UDP datagrams. Errors that are not a
+    /// `WouldBlock` are stream-level failures already latched by
+    /// `read_datagram` and always mean a dead connection.
     fn drain(&mut self) -> Result<(), io::Error> {
         loop {
             match self.read_datagram() {
-                Ok(Some(data)) => {
-                    let (src, payload) = Self::parse_datagram(&data)?;
-                    if self.inflight.len() < MAX_INFLIGHT {
-                        self.inflight.push_back((src, payload.to_vec()));
+                Ok(Some(data)) => match Self::parse_datagram(&data) {
+                    Ok((src, payload)) => {
+                        if self.inflight.len() < MAX_INFLIGHT {
+                            self.inflight.push_back((src, payload.to_vec()));
+                        }
                     }
-                }
+                    Err(err) => debug!("Dropping malformed ws datagram: {}", err),
+                },
                 Ok(None) => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e),
@@ -212,18 +260,22 @@ impl ProxyConnection {
 
 impl AsRawFd for ProxyConnection {
     fn as_raw_fd(&self) -> RawFd {
-        match self.socket.get_ref() {
-            MaybeTlsStream::Plain(stream) => stream.as_raw_fd(),
-            _ => unimplemented!()
-        }
+        self.fd
     }
 }
 
 impl Socket for ProxyConnection {
     fn listen(url: &str) -> Result<Self, io::Error> {
         let parsed_url = io_error!(Url::parse(url), "Invalid URL {}: {}", url)?;
-        let (mut socket, _) = io_error!(connect(parsed_url.as_str()), "Failed to connect to URL {}: {}", url)?;
+        let mut config = WebSocketConfig::default();
+        config.max_write_buffer_size = MAX_WRITE_BUFFER;
+        let (mut socket, _) = io_error!(connect_with_config(parsed_url.as_str(), Some(config), 3), "Failed to connect to URL {}: {}", url)?;
         socket.get_mut().set_nodelay(true)?;
+        let fd = match socket.get_ref() {
+            MaybeTlsStream::Plain(stream) => stream.as_raw_fd(),
+            _ => return Err(io::Error::new(io::ErrorKind::Other, "TLS websocket connections are not supported")),
+        };
+        set_tcp_keepalive(fd);
         // Initial handshake: one binary frame carrying the proxy's UDP
         // forwarding address. The stream is still in blocking mode here.
         let addr_data = loop {
@@ -236,11 +288,9 @@ impl Socket for ProxyConnection {
         let addr = read_addr(Cursor::new(&addr_data))?;
         // Nonblocking from here on: a blocking read could stall the whole
         // single-threaded event loop (control frames would re-enter read()).
-        match socket.get_ref() {
-            MaybeTlsStream::Plain(stream) => stream.set_nonblocking(true)?,
-            _ => unimplemented!(),
-        }
-        Ok(ProxyConnection { addr, socket, dead: None, inflight: VecDeque::new() })
+        // fcntl works for any stream variant once TLS support is compiled in.
+        set_nonblocking(fd)?;
+        Ok(ProxyConnection { addr, socket, fd, dead: None, inflight: VecDeque::new() })
     }
 
     fn receive(&mut self, buffer: &mut MsgBuffer) -> Result<SocketAddr, io::Error> {
@@ -291,6 +341,13 @@ impl Socket for ProxyConnection {
             // the frame queued and later socket operations flush it, so the
             // datagram counts as sent like a UDP datagram in a full queue.
             Err(tungstenite::Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => Ok(data.len()),
+            // Bounded write buffer is full: the frame is handed back unqueued,
+            // so drop the datagram like a tail-drop in a full kernel queue
+            // instead of growing memory without bound on a stalled stream.
+            Err(tungstenite::Error::WriteBufferFull(_)) => {
+                debug!("WS write buffer full, dropping datagram for {}", addr);
+                Ok(data.len())
+            }
             Err(e) => Err(self.ws_err(e)),
         }
     }
@@ -422,6 +479,33 @@ mod tests {
         let mut addrs = [sa(), sa()];
         assert_eq!(con.receive_batch(&mut bufs, &mut addrs).unwrap(), 0);
         assert!(start.elapsed() < Duration::from_millis(500), "receive_batch stalled");
+        assert!(con.fatal_error().is_none());
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn malformed_frame_is_dropped_not_fatal() {
+        // A frame too short for the address header is dropped like a corrupt
+        // UDP datagram; the connection stays alive and later valid datagrams
+        // are delivered.
+        let (mut con, srv) = connect(|mut ws| {
+            ws.write(Message::binary(vec![1, 2, 3])).unwrap();
+            ws.write(Message::binary(datagram(b"valid"))).unwrap();
+            ws.flush().unwrap();
+            thread::sleep(Duration::from_millis(300));
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let mut bufs = [MsgBuffer::new(0)];
+            let mut addrs = [sa()];
+            let n = con.receive_batch(&mut bufs, &mut addrs).unwrap();
+            if n == 1 {
+                assert_eq!(bufs[0].message(), b"valid");
+                break;
+            }
+            assert!(Instant::now() < deadline, "valid datagram never delivered");
+            thread::sleep(Duration::from_millis(10));
+        }
         assert!(con.fatal_error().is_none());
         srv.join().unwrap();
     }
