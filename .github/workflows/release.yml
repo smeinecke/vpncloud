@@ -142,6 +142,10 @@ jobs:
         with:
           name: deb
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: static
+          path: static
       - name: Prepare per-distro filenames (version_by_filename needs ~codename in version segment)
         run: |
           mkdir -p apt-pkg
@@ -153,6 +157,22 @@ jobs:
               cp "$f" "apt-pkg/${name_ver}~${codename}_${arch}.deb"
             done
           done
+          # stretch (glibc 2.24) cannot run the buster-built binaries
+          # (GLIBC_2.28), so its debs carry the musl static binaries
+          # under a ~stretch version suffix instead. The suffix sorts
+          # below the plain revision, so a dist-upgrade to buster swaps
+          # cleanly to the glibc build.
+          for a in amd64 arm64 armel armhf; do
+            deb=$(echo dist/vpncloud_*_"$a".deb)
+            bin=$(echo static/vpncloud_*_static_"$a")
+            ver=$(dpkg-deb -f "$deb" Version)
+            rm -rf repack
+            dpkg-deb -R "$deb" repack
+            install -m 0755 "$bin" repack/usr/bin/vpncloud
+            sed -i "s/^Version: .*/Version: ${ver}~stretch/; /^Depends:/d; s/^Installed-Size: .*/Installed-Size: $(du -sk repack | cut -f1)/" repack/DEBIAN/control
+            dpkg-deb -b repack "apt-pkg/vpncloud_${ver}~stretch_${a}.deb"
+          done
+          rm -rf repack
           ls apt-pkg/
       - name: Publish to Github pages APT repo
         uses: smeinecke/apt-repo-action@f7bfcf90edda137bd1c808863ae2bc24cea959df # v2.2.1
@@ -171,6 +191,7 @@ jobs:
             trixie
             jammy
             noble
+            stretch
           file: |
             apt-pkg/*.deb
           version_by_filename: true

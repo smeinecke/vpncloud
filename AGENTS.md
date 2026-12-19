@@ -113,9 +113,12 @@ changelog entry disagree. Build jobs produce 5 debs, 5 rpms and 4 static
 musl binaries via the docker actions in `.github/actions/`; `smoke-test`
 runs every artifact under qemu-user; `release` creates the GitHub release;
 `apt-publish` pushes the debs to the `gh-pages` APT repo (Debian buster,
-bullseye, bookworm, trixie; Ubuntu jammy, noble) via
+bullseye, bookworm, trixie; Ubuntu jammy, noble; Debian stretch) via
 `smeinecke/apt-repo-action` using `version_by_filename` (`~codename` in
-the version segment).
+the version segment). stretch gets special debs repacked from the musl
+static binaries (glibc 2.24 cannot run the GLIBC_2.28-linked regular
+build) with version suffix `~stretch`, which sorts below the plain
+revision so a dist-upgrade swaps to the glibc build.
 
 reprepro names pool files from the deb control metadata, not the file
 name, so all suites share one pool file per version+arch. Deb builds are
