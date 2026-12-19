@@ -45,7 +45,7 @@ pub type Hash = ahash::RandomState;
 const MAX_RECONNECT_INTERVAL: u16 = 3600;
 const RESOLVE_INTERVAL: Time = 300;
 pub const STATS_INTERVAL: Time = 60;
-const OWN_ADDRESS_RESET_INTERVAL: Time = 300;
+const OWN_ADDRESS_RESET_INTERVAL: Time = 30;
 const SPACE_BEFORE: usize = 100;
 #[cfg(target_os = "linux")]
 const RECV_BATCH_SIZE: usize = 16;
@@ -330,22 +330,44 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
         self.send_to(addr, msg)
     }
 
-    pub fn reset_own_addresses(&mut self) -> io::Result<()> {
-        self.own_addresses.clear();
+    /// Computes the locally detected addresses: configured advertise
+    /// addresses, the socket address and port-forwarded addresses. Addresses
+    /// learned from peers (they report which address they see us under) are
+    /// deliberately not part of this set.
+    fn detect_own_addresses(&self) -> io::Result<AddrList> {
         let socket_addr = self.socket.address().map(mapped_addr)?;
+        let mut addrs = AddrList::new();
         // 1) Specified advertise addresses
         for addr in &self.config.advertise_addresses {
-            self.own_addresses.push(parse_listen(addr, socket_addr.port()));
+            addrs.push(parse_listen(addr, socket_addr.port()));
         }
         // 2) Address of UDP socket
-        self.own_addresses.push(socket_addr);
+        addrs.push(socket_addr);
         // 3) Addresses from port forwarding
         if let Some(ref pfw) = self.port_forwarding {
-            self.own_addresses.push(pfw.get_internal_ip().into());
-            self.own_addresses.push(pfw.get_external_ip().into());
+            addrs.push(pfw.get_internal_ip().into());
+            addrs.push(pfw.get_external_ip().into());
         }
-        debug!("Own addresses: {:?}", self.own_addresses);
-        // TODO: detect address changes and call event
+        Ok(addrs)
+    }
+
+    /// Compares two address lists as sets - reordering (e.g. a learned
+    /// address becoming detected) must not count as a change.
+    fn same_addr_list(a: &[SocketAddr], b: &[SocketAddr]) -> bool {
+        a.len() == b.len() && a.iter().all(|addr| b.contains(addr))
+    }
+
+    pub fn reset_own_addresses(&mut self) -> io::Result<()> {
+        // Rebuild the detected part but keep peer-learned addresses so that
+        // periodic resets do not oscillate the published set.
+        let mut addrs = self.detect_own_addresses()?;
+        for addr in &self.own_addresses {
+            if !addrs.contains(addr) {
+                addrs.push(*addr);
+            }
+        }
+        debug!("Own addresses: {:?}", addrs);
+        self.own_addresses = addrs;
         Ok(())
     }
 
@@ -583,9 +605,20 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             self.load_beacon()?;
             self.next_beacon = now + Time::from(self.config.beacon_interval);
         }
-        // Periodically reset own peers
+        // Periodically re-detect local addresses to pick up dynamic address
+        // changes (upstream issue dswd/vpncloud#326). Note this only sees
+        // locally visible addresses: an ISP-side change behind NAT still
+        // relies on peer timeouts and peer-learned addresses.
         if self.next_own_address_reset <= now {
+            let prev = self.own_addresses.clone();
             self.reset_own_addresses().map_err(|err| Error::SocketIo("Failed to get own addresses", err))?;
+            if !Self::same_addr_list(&self.own_addresses, &prev) {
+                info!("Local addresses changed, publishing update: {:?}", self.own_addresses);
+                let info = self.create_node_info();
+                info.encode(&mut buffer)?;
+                self.broadcast_msg(MESSAGE_TYPE_NODE_INFO, &mut buffer)?;
+                self.reconnect_to_peers()?;
+            }
             self.next_own_address_reset = now + OWN_ADDRESS_RESET_INTERVAL;
         }
         Ok(())

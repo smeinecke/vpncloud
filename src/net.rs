@@ -288,6 +288,12 @@ impl MockSocket {
         MOCK_SOCKET_NAT.with(|t| t.store(nat, Ordering::SeqCst))
     }
 
+    /// Changes the socket's local address, simulating a roaming or renumbered
+    /// host interface.
+    pub fn set_address(&mut self, address: SocketAddr) {
+        self.address = address;
+    }
+
     pub fn get_nat() -> bool {
         MOCK_SOCKET_NAT.with(|t| t.load(Ordering::SeqCst))
     }

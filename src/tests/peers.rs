@@ -119,6 +119,30 @@ fn reconnect_after_timeout() {
 }
 
 #[test]
+fn republish_on_address_change() {
+    let config = Config::default();
+    let mut sim = TapSimulator::new();
+    let node1 = sim.add_node(false, &config);
+    let node2 = sim.add_node(false, &config);
+
+    sim.connect(node1, node2);
+    sim.simulate_all_messages();
+    assert!(sim.is_connected(node1, node2));
+
+    // Periodic re-detection without an actual change produces no traffic
+    sim.simulate_time(30);
+    sim.set_time(31);
+    sim.trigger_node_housekeep(node1);
+    assert_eq!(0, sim.message_count());
+
+    // A changed local address is published to peers on the next check
+    sim.get_node(node1).socket().set_address("[2001:db8::1]:3210".parse().unwrap());
+    sim.set_time(61);
+    sim.trigger_node_housekeep(node1);
+    assert_eq!(1, sim.message_count());
+}
+
+#[test]
 fn lost_init_ping() {
     let config = Config::default();
     let mut sim = TapSimulator::new();
