@@ -47,7 +47,10 @@ vpncloud - Peer-to-peer VPN
   a port number is given, then the socket will listen on all IPs (v4 and v6),
   otherwise the socket will only listen on the given IP.
   Alternatively, a websocket proxy URL (starting with ws://) can be given 
-  here. Please see the section *WEBSOCKET PROXY* for more info.
+  here; if the host part is unspecified (ws://0.0.0.0:port, ws://[::]:port or
+  ws://*:port) or the *ws-listen://* scheme is used, the node listens for
+  websocket peers natively instead. Please see the section *WEBSOCKET PROXY*
+  for more info.
   [default: **3210**]
 
 *-c <addr>*, *--peer <addr>*, *--connect <addr>*::
@@ -553,6 +556,20 @@ supervisor that restarts it automatically - the shipped *vpncloud@.service*
 unit does this via *Restart=on-failure* - so that a fresh instance can establish
 a new proxy connection. Note that the shutdown hook, the final close message
 and *ifdown* are skipped on this fatal path.
+
+=== NATIVE WEBSOCKET LISTEN
+
+A node can also accept websocket connections natively, without a separate
+*ws-proxy* process, by listening on an unspecified websocket address:
+*--listen ws://0.0.0.0:3210*, *--listen ws://[::]:3210*, *--listen ws://\*:3210*
+or *--listen ws-listen://addr:port*. Other nodes then use this node as a peer
+with the *ws://* scheme (e.g. *--peer ws://example.com:3210*). Native websocket
+listeners speak the same protocol as a ws-proxy for that direction, so such a
+node can be combined with proxied nodes and with native listeners on other
+nodes; peers of a native listener are addressed by their TCP endpoint, the same
+way UDP peers are addressed by their UDP endpoint. Inbound datagram queues are
+bounded and stalled connections tail-drop datagrams, so an unresponsive peer
+cannot exhaust memory.
 
 
 == HOOK SCRIPTS

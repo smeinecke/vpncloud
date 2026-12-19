@@ -65,7 +65,7 @@ use crate::{
 };
 
 #[cfg(feature = "websocket")]
-use crate::wsproxy::ProxyConnection;
+use crate::wsproxy::{native_ws_bind, ProxyConnection, WsNativeSocket};
 
 struct DualLogger {
     file: Option<Mutex<File>>,
@@ -135,6 +135,12 @@ fn run_script(script: &str, ifname: &str) {
 /// colon (`1.2.3.4:5000`). Unbracketed IPv6 addresses contain multiple colons
 /// and never carry a port in this notation.
 fn normalize_peer_addr(addr: &str, default_port: u16) -> String {
+    // Peers reached through a native websocket listener are given as
+    // ws://addr:port - the transport is implicit in the socket type.
+    let addr = addr
+        .strip_prefix("ws://")
+        .or_else(|| addr.strip_prefix("wss://"))
+        .unwrap_or(addr);
     let has_port = match addr.rfind(']') {
         Some(pos) => addr[pos..].contains(':'),
         None => addr.matches(':').count() == 1,
@@ -366,6 +372,15 @@ fn main() {
     debug!("Config: {:?}", config);
     if config.crypto.password.is_none() && config.crypto.private_key.is_none() {
         error!("Either password or private key must be set in config or given as parameter");
+        return;
+    }
+    #[cfg(feature = "websocket")]
+    if native_ws_bind(&config.listen).is_some() {
+        let socket = try_fail!(WsNativeSocket::listen(&config.listen), "Failed to open websocket listen socket {}: {}", config.listen);
+        match config.device_type {
+            Type::Tap => run::<payload::Frame, _>(config, socket),
+            Type::Tun => run::<payload::Packet, _>(config, socket),
+        }
         return;
     }
     #[cfg(feature = "websocket")]

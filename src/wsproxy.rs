@@ -10,13 +10,14 @@ use super::{
 };
 use byteorder::{NetworkEndian, ReadBytesExt, WriteBytesExt};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     io::{self, Cursor, Read, Write},
     net::{Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket},
     os::unix::io::{AsRawFd, RawFd},
+    sync::{mpsc, Arc, Mutex, Once},
     thread::spawn,
 };
-use tungstenite::{client::connect_with_config, protocol::{WebSocket, WebSocketConfig}, Message, accept, stream::{MaybeTlsStream, NoDelay}};
+use tungstenite::{client::connect_with_config, protocol::{WebSocket, WebSocketConfig}, Message, accept, accept_with_config, stream::{MaybeTlsStream, NoDelay}};
 use url::Url;
 
 macro_rules! io_error {
@@ -365,6 +366,505 @@ impl Socket for ProxyConnection {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Native websocket transport (#40): the node itself is a websocket endpoint
+// and peers connect with `-c ws://addr:port`, no proxy needed.
+// ---------------------------------------------------------------------------
+
+/// Maximum datagrams queued on a single websocket connection; beyond that,
+/// datagrams are dropped (UDP semantics).
+const WS_CONN_QUEUE: usize = 256;
+/// Datagrams queued per peer while an outbound connection is being established.
+const WS_PENDING_OUT: usize = 64;
+/// Global cap on datagrams received but not yet consumed by the event loop.
+const WS_INBOUND_CAP: usize = 4096;
+/// Poll timeout while a partial ws write needs to be flushed.
+const WS_FLUSH_RETRY_MS: libc::c_int = 50;
+
+/// Decides whether a `listen` URL means "bind a native websocket server".
+///
+/// `ws-listen://addr:port` always binds. `ws://0.0.0.0:port`, `ws://[::]:port`
+/// and `ws://*:port` bind as well. `ws://host:port` with any other host keeps
+/// the old meaning of connecting to a websocket proxy (#205).
+pub fn native_ws_bind(listen: &str) -> Option<String> {
+    let (rest, force) = if let Some(rest) = listen.strip_prefix("ws-listen://") {
+        (rest, true)
+    } else if let Some(rest) = listen.strip_prefix("ws://") {
+        (rest, false)
+    } else {
+        return None;
+    };
+    let hostport = rest.split('/').next().unwrap_or(rest);
+    if force {
+        return Some(hostport.to_string());
+    }
+    let host = if let Some(inner) = hostport.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("")
+    } else if let Some((host, _)) = hostport.rsplit_once(':') {
+        host
+    } else {
+        hostport
+    };
+    if host.is_empty() || host == "*" || host == "0.0.0.0" || host == "::" {
+        Some(hostport.to_string())
+    } else {
+        None
+    }
+}
+
+fn ws_peer_url(addr: SocketAddr) -> String {
+    format!("ws://{}/", crate::util::addr_nice(addr))
+}
+
+/// A nonblocking loopback socket used to wake the event loop and per-connection
+/// threads when queued datagrams are ready.
+fn wakeup_socket() -> io::Result<(UdpSocket, SocketAddr)> {
+    for bind in ["127.0.0.1:0", "[::1]:0"] {
+        if let Ok(sock) = UdpSocket::bind(bind) {
+            sock.set_nonblocking(true)?;
+            let addr = sock.local_addr()?;
+            return Ok((sock, addr));
+        }
+    }
+    Err(io::Error::last_os_error())
+}
+
+fn drain_socket(sock: &UdpSocket) {
+    let mut discard = [0u8; 64];
+    while sock.recv_from(&mut discard).is_ok() {}
+}
+
+#[derive(Clone)]
+struct ConnHandle {
+    tx: mpsc::SyncSender<Vec<u8>>,
+    wake: Arc<UdpSocket>,
+    wake_addr: SocketAddr,
+}
+
+impl ConnHandle {
+    fn poke(&self) {
+        let _ = self.wake.send_to(&[1], self.wake_addr);
+    }
+}
+
+/// Waits on a connection's stream and wakeup fds; returns (stream, wake) revents.
+fn wait_conn(stream_fd: RawFd, wake_fd: RawFd, timeout: libc::c_int) -> (i16, i16) {
+    let mut fds = [
+        libc::pollfd { fd: stream_fd, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: wake_fd, events: libc::POLLIN, revents: 0 },
+    ];
+    if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } <= 0 {
+        return (0, 0);
+    }
+    (fds[0].revents, fds[1].revents)
+}
+
+/// One thread per websocket connection: forwards frames in both directions.
+///
+/// `rx` carries datagrams queued by the event loop; `conn_wake` pokes this
+/// thread out of poll so writes happen immediately instead of on a timer.
+/// Incoming payloads are pushed to `inbound` and the socket wakeup is poked.
+fn run_ws_conn<S: Read + Write>(
+    mut ws: WebSocket<S>,
+    stream_fd: RawFd,
+    peer: SocketAddr,
+    inbound: Arc<Mutex<VecDeque<(SocketAddr, Vec<u8>)>>>,
+    inbound_wake: UdpSocket,
+    inbound_addr: SocketAddr,
+    rx: mpsc::Receiver<Vec<u8>>,
+    conn_wake: UdpSocket,
+    conns: Arc<Mutex<HashMap<SocketAddr, ConnHandle>>>,
+) {
+    let mut flush_pending = false;
+    'outer: loop {
+        loop {
+            match rx.try_recv() {
+                Ok(data) => match ws.send(Message::Binary(data.into())) {
+                    Ok(()) | Err(tungstenite::Error::WriteBufferFull(_)) => {}
+                    Err(tungstenite::Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => flush_pending = true,
+                    Err(e) => {
+                        debug!("Websocket connection to {} closed on write error: {}", peer, e);
+                        break 'outer;
+                    }
+                },
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => break 'outer,
+            }
+        }
+        if flush_pending {
+            match ws.flush() {
+                Ok(()) => flush_pending = false,
+                Err(tungstenite::Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => {
+                    debug!("Websocket connection to {} closed on flush error: {}", peer, e);
+                    break 'outer;
+                }
+            }
+        }
+        let timeout = if flush_pending { WS_FLUSH_RETRY_MS } else { -1 };
+        let (stream_re, wake_re) = wait_conn(stream_fd, conn_wake.as_raw_fd(), timeout);
+        if stream_re & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) as i16 != 0 {
+            break;
+        }
+        if wake_re & libc::POLLIN as i16 != 0 {
+            drain_socket(&conn_wake);
+        }
+        if stream_re & libc::POLLIN as i16 != 0 {
+            loop {
+                match ws.read() {
+                    Ok(Message::Binary(data)) => {
+                        let mut inbound = inbound.lock().unwrap();
+                        if inbound.len() < WS_INBOUND_CAP {
+                            inbound.push_back((peer, data.to_vec()));
+                            drop(inbound);
+                            let _ = inbound_wake.send_to(&[1], inbound_addr);
+                        } else {
+                            debug!("Dropping datagram from {} - inbound queue full", peer);
+                        }
+                    }
+                    Ok(Message::Ping(pong)) => {
+                        if ws.send(Message::Pong(pong)).is_err() {
+                            break 'outer;
+                        }
+                    }
+                    Ok(Message::Close(_)) => break 'outer,
+                    Ok(_) => {}
+                    Err(tungstenite::Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        debug!("Websocket connection to {} closed on read error: {}", peer, e);
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+    conns.lock().unwrap().remove(&peer);
+    info!("Websocket connection to {} closed", peer);
+}
+
+/// Direct websocket transport: this node listens on TCP and speaks raw
+/// vpncloud messages in binary ws frames with its peers.
+///
+/// The pollable fd is a loopback wakeup socket; per-connection threads do all
+/// stream I/O and funnel datagrams through `inbound`/`conns` queues. Peers are
+/// keyed by their TCP endpoint, the same way UDP peers are keyed by their UDP
+/// endpoint.
+pub struct WsNativeSocket {
+    addr: SocketAddr,
+    wakeup: UdpSocket,
+    wakeup_addr: SocketAddr,
+    inbound: Arc<Mutex<VecDeque<(SocketAddr, Vec<u8>)>>>,
+    conns: Arc<Mutex<HashMap<SocketAddr, ConnHandle>>>,
+    connecting: Arc<Mutex<HashSet<SocketAddr>>>,
+    pending_out: Arc<Mutex<HashMap<SocketAddr, VecDeque<Vec<u8>>>>>,
+    /// The bound listener, taken by `start` when the accept thread is spawned.
+    listener: Mutex<Option<TcpListener>>,
+    /// Outbound datagrams queued before `start` ran (e.g. sends that happen
+    /// before daemonize forks - threads do not survive fork, so no connection
+    /// thread may be spawned yet).
+    deferred: Mutex<HashMap<SocketAddr, VecDeque<Vec<u8>>>>,
+    start_once: Once,
+}
+
+impl WsNativeSocket {
+    fn poke(&self) {
+        let _ = self.wakeup.send_to(&[1], self.wakeup_addr);
+    }
+
+    /// Handshakes and registers an accepted stream, then runs its io loop.
+    /// Runs on a per-connection thread so a stalled client handshake cannot
+    /// block the accept loop.
+    fn run_accepted(
+        stream: TcpStream,
+        peer: SocketAddr,
+        inbound: Arc<Mutex<VecDeque<(SocketAddr, Vec<u8>)>>>,
+        inbound_wake: UdpSocket,
+        inbound_addr: SocketAddr,
+        conns: Arc<Mutex<HashMap<SocketAddr, ConnHandle>>>,
+    ) {
+        let peer = mapped_addr(peer);
+        let mut config = WebSocketConfig::default();
+        config.max_write_buffer_size = MAX_WRITE_BUFFER;
+        let stream_fd = stream.as_raw_fd();
+        let ws = match accept_with_config(stream, Some(config)) {
+            Ok(ws) => ws,
+            Err(e) => {
+                debug!("Websocket handshake with {} failed: {}", peer, e);
+                return;
+            }
+        };
+        if set_nonblocking(stream_fd).is_err() {
+            return;
+        }
+        set_tcp_keepalive(stream_fd);
+        let _ = ws.get_ref().set_nodelay(true);
+        let (tx, rx) = mpsc::sync_channel(WS_CONN_QUEUE);
+        let (conn_wake, wake_addr) = match wakeup_socket() {
+            Ok(pair) => pair,
+            Err(e) => {
+                error!("Failed to create connection wakeup socket: {}", e);
+                return;
+            }
+        };
+        conns.lock().unwrap().insert(peer, ConnHandle { tx, wake: Arc::new(conn_wake.try_clone().expect("clone wakeup")), wake_addr });
+        info!("Websocket peer {} connected", peer);
+        run_ws_conn(ws, stream_fd, peer, inbound, inbound_wake, inbound_addr, rx, conn_wake, conns);
+    }
+
+    /// Starts all socket threads. Must only run after daemonize has forked:
+    /// spawned threads do not survive fork, so construction and pre-fork sends
+    /// only bind sockets and queue datagrams. Called lazily from the event
+    /// loop entry points (as_raw_fd/receive), all of which run post-fork.
+    fn start(&self) {
+        self.start_once.call_once(|| {
+            let listener = self.listener.lock().unwrap().take();
+            if let Some(listener) = listener {
+                let local = self.addr;
+                let inbound = self.inbound.clone();
+                let inbound_wake = self.wakeup.try_clone().expect("clone wakeup");
+                let wakeup_addr = self.wakeup_addr;
+                let conns = self.conns.clone();
+                spawn(move || {
+                    info!("Listening for websocket peers on ws://{}", local);
+                    for stream in listener.incoming() {
+                        match stream {
+                            Ok(stream) => {
+                                let peer = match stream.peer_addr() {
+                                    Ok(peer) => peer,
+                                    Err(_) => continue,
+                                };
+                                let inbound = inbound.clone();
+                                let inbound_wake = inbound_wake.try_clone().expect("clone wakeup");
+                                let conns = conns.clone();
+                                spawn(move || {
+                                    Self::run_accepted(stream, peer, inbound, inbound_wake, wakeup_addr, conns)
+                                });
+                            }
+                            Err(err) => error!("Websocket accept error: {}", err),
+                        }
+                    }
+                });
+            }
+            let deferred = std::mem::take(&mut *self.deferred.lock().unwrap());
+            for (addr, queue) in deferred {
+                self.pending_out.lock().unwrap().insert(addr, queue);
+                self.connecting.lock().unwrap().insert(addr);
+                self.spawn_connect(addr);
+            }
+        });
+    }
+
+    /// Queues `first` for an outbound websocket connection to `addr` and
+    /// spawns the connection thread unless one is already up or connecting.
+    fn connect_out(&self, addr: SocketAddr, first: Vec<u8>) {
+        let addr = mapped_addr(addr);
+        {
+            let mut pending = self.pending_out.lock().unwrap();
+            let queue = pending.entry(addr).or_default();
+            if queue.len() < WS_PENDING_OUT {
+                queue.push_back(first);
+            }
+        }
+        {
+            let mut connecting = self.connecting.lock().unwrap();
+            if self.conns.lock().unwrap().contains_key(&addr) || !connecting.insert(addr) {
+                return;
+            }
+        }
+        self.spawn_connect(addr);
+    }
+
+    /// Spawns the thread performing the outbound handshake to `addr` and then
+    /// running the connection io loop. `addr` must already be in `connecting`.
+    fn spawn_connect(&self, addr: SocketAddr) {
+        let url = ws_peer_url(addr);
+        let inbound = self.inbound.clone();
+        let inbound_wake = self.wakeup.try_clone().expect("clone wakeup");
+        let inbound_addr = self.wakeup_addr;
+        let conns = self.conns.clone();
+        let connecting = self.connecting.clone();
+        let pending_out = self.pending_out.clone();
+        spawn(move || {
+            let mut config = WebSocketConfig::default();
+            config.max_write_buffer_size = MAX_WRITE_BUFFER;
+            match connect_with_config(&url, Some(config), 3) {
+                Ok((mut ws, _)) => {
+                    let _ = ws.get_mut().set_nodelay(true);
+                    let stream_fd = match ws.get_mut() {
+                        MaybeTlsStream::Plain(stream) => stream.as_raw_fd(),
+                        _ => {
+                            error!("TLS websocket connections are not supported");
+                            connecting.lock().unwrap().remove(&addr);
+                            pending_out.lock().unwrap().remove(&addr);
+                            return;
+                        }
+                    };
+                    if set_nonblocking(stream_fd).is_err() {
+                        connecting.lock().unwrap().remove(&addr);
+                        pending_out.lock().unwrap().remove(&addr);
+                        return;
+                    }
+                    set_tcp_keepalive(stream_fd);
+                    let (tx, rx) = mpsc::sync_channel(WS_CONN_QUEUE);
+                    if let Some(queued) = pending_out.lock().unwrap().remove(&addr) {
+                        for msg in queued {
+                            if tx.try_send(msg).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    let (conn_wake, wake_addr) = match wakeup_socket() {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            error!("Failed to create connection wakeup socket: {}", e);
+                            connecting.lock().unwrap().remove(&addr);
+                            return;
+                        }
+                    };
+                    conns.lock().unwrap().insert(addr, ConnHandle { tx, wake: Arc::new(conn_wake.try_clone().expect("clone wakeup")), wake_addr });
+                    connecting.lock().unwrap().remove(&addr);
+                    info!("Websocket connection to {} established", addr);
+                    run_ws_conn(ws, stream_fd, addr, inbound, inbound_wake, inbound_addr, rx, conn_wake, conns);
+                }
+                Err(err) => {
+                    warn!("Native websocket connect to {} failed: {}", url, err);
+                    connecting.lock().unwrap().remove(&addr);
+                    pending_out.lock().unwrap().remove(&addr);
+                }
+            }
+        });
+    }
+}
+
+impl AsRawFd for WsNativeSocket {
+    fn as_raw_fd(&self) -> RawFd {
+        self.start();
+        self.wakeup.as_raw_fd()
+    }
+}
+
+impl Socket for WsNativeSocket {
+    fn listen(url: &str) -> Result<Self, io::Error> {
+        let bind_str = native_ws_bind(url)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("Not a native websocket listen URL: {}", url)))?;
+        let bind_addr = parse_listen(&bind_str, 8080);
+        let listener = TcpListener::bind(bind_addr)?;
+        let local = listener.local_addr()?;
+        let (wakeup, wakeup_addr) = wakeup_socket()?;
+        let socket = Self {
+            addr: local,
+            wakeup,
+            wakeup_addr,
+            inbound: Arc::new(Mutex::new(VecDeque::new())),
+            conns: Arc::new(Mutex::new(HashMap::new())),
+            connecting: Arc::new(Mutex::new(HashSet::new())),
+            pending_out: Arc::new(Mutex::new(HashMap::new())),
+            listener: Mutex::new(Some(listener)),
+            deferred: Mutex::new(HashMap::new()),
+            start_once: Once::new(),
+        };
+        Ok(socket)
+    }
+
+    fn receive(&mut self, buffer: &mut MsgBuffer) -> Result<SocketAddr, io::Error> {
+        self.start();
+        // Single-datagram interface for non-Linux platforms; Linux uses the
+        // batched path. Blocks on the wakeup socket until a datagram arrives.
+        loop {
+            drain_socket(&self.wakeup);
+            let mut inbound = self.inbound.lock().unwrap();
+            if let Some((addr, data)) = inbound.pop_front() {
+                let has_more = !inbound.is_empty();
+                drop(inbound);
+                if has_more {
+                    self.poke();
+                }
+                buffer.clear();
+                buffer.set_length(data.len());
+                buffer.message_mut().copy_from_slice(&data);
+                return Ok(addr);
+            }
+            drop(inbound);
+            let mut fds = [libc::pollfd { fd: self.wakeup.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+            unsafe { libc::poll(fds.as_mut_ptr(), 1, -1) };
+        }
+    }
+
+    fn receive_batch(&mut self, buffers: &mut [MsgBuffer], addrs: &mut [SocketAddr]) -> Result<usize, io::Error> {
+        self.start();
+        if buffers.is_empty() || addrs.is_empty() {
+            return Ok(0);
+        }
+        drain_socket(&self.wakeup);
+        let count = buffers.len().min(addrs.len());
+        let mut n = 0;
+        {
+            let mut inbound = self.inbound.lock().unwrap();
+            while n < count {
+                if let Some((addr, data)) = inbound.pop_front() {
+                    buffers[n].clear();
+                    buffers[n].set_length(data.len());
+                    buffers[n].message_mut().copy_from_slice(&data);
+                    addrs[n] = addr;
+                    n += 1;
+                } else {
+                    break;
+                }
+            }
+            let has_more = !inbound.is_empty();
+            drop(inbound);
+            if has_more {
+                self.poke();
+            }
+        }
+        Ok(n)
+    }
+
+    fn send(&mut self, data: &[u8], addr: SocketAddr) -> Result<usize, io::Error> {
+        let addr = mapped_addr(addr);
+        let handle = self.conns.lock().unwrap().get(&addr).cloned();
+        if let Some(handle) = handle {
+            match handle.tx.try_send(data.to_vec()) {
+                Ok(()) => {
+                    handle.poke();
+                    return Ok(data.len());
+                }
+                // A full per-connection queue tail-drops the datagram, matching
+                // UDP semantics on a congested link.
+                Err(mpsc::TrySendError::Full(_)) => return Ok(data.len()),
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    self.conns.lock().unwrap().remove(&addr);
+                }
+            }
+        }
+        if self.start_once.is_completed() {
+            self.connect_out(addr, data.to_vec());
+        } else {
+            // Not started yet: this process has not forked, so a spawned
+            // thread would not survive daemonize. Queue the datagram; start()
+            // turns it into a real connection.
+            let mut deferred = self.deferred.lock().unwrap();
+            let queue = deferred.entry(addr).or_default();
+            if queue.len() < WS_PENDING_OUT {
+                queue.push_back(data.to_vec());
+            }
+        }
+        Ok(data.len())
+    }
+
+    fn address(&self) -> Result<SocketAddr, io::Error> {
+        let mut addr = self.addr;
+        if addr.ip().is_unspecified() {
+            addr.set_ip(get_ip()?);
+        }
+        Ok(addr)
+    }
+
+    fn create_port_forwarding(&self) -> Option<PortForwarding> {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,5 +1055,56 @@ mod tests {
         assert_eq!(con.send(&payload, PEER.parse().unwrap()).unwrap(), payload.len());
         srv.join().unwrap();
         assert!(con.fatal_error().is_none());
+    }
+
+    #[test]
+    fn native_bind_detects_unspecified() {
+        assert_eq!(native_ws_bind("ws://0.0.0.0:8080").as_deref(), Some("0.0.0.0:8080"));
+        assert_eq!(native_ws_bind("ws://[::]:8080").as_deref(), Some("[::]:8080"));
+        assert_eq!(native_ws_bind("ws://*:8080").as_deref(), Some("*:8080"));
+        assert_eq!(native_ws_bind("ws-listen://127.0.0.1:9000").as_deref(), Some("127.0.0.1:9000"));
+        assert!(native_ws_bind("ws://example.com:3210").is_none());
+        assert!(native_ws_bind("3210").is_none());
+    }
+
+    #[test]
+    fn native_ws_localhost_send_recv() {
+        let mut server = WsNativeSocket::listen("ws-listen://127.0.0.1:0").expect("server listen");
+        let server_addr = server.address().expect("server addr");
+        let mut client = WsNativeSocket::listen("ws-listen://127.0.0.1:0").expect("client listen");
+        // In production as_raw_fd is called by the event loop setup before any
+        // send; it lazily spawns the socket threads (they must not exist before
+        // daemonize forks). Trigger the same start here.
+        let _ = client.as_raw_fd();
+        client.send(b"hello-ws", server_addr).expect("send");
+
+        let mut bufs: Vec<MsgBuffer> = (0..4).map(|_| MsgBuffer::new(100)).collect();
+        let mut addrs = [SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)); 4];
+        let start = Instant::now();
+        let n = loop {
+            let n = server.receive_batch(&mut bufs, &mut addrs).expect("recv");
+            if n > 0 {
+                break n;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "datagram never arrived");
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(n, 1);
+        assert_eq!(bufs[0].message(), b"hello-ws");
+        let from = addrs[0];
+
+        server.send(b"pong-ws", from).expect("reply");
+        let start = Instant::now();
+        let n = loop {
+            let n = client.receive_batch(&mut bufs, &mut addrs).expect("recv");
+            if n > 0 {
+                break n;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "reply never arrived");
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(n, 1);
+        assert_eq!(bufs[0].message(), b"pong-ws");
+        assert_eq!(addrs[0], mapped_addr(server_addr));
     }
 }
