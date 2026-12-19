@@ -22,7 +22,6 @@ Architectures: amd64 i386 armel armhf arm64
 Components: main
 SignWith: 1DA3AF6A79F7257A56D20FC65F11245D27E90E29
 
-
 Description: smeinecke/vpncloud
 Codename: jammy
 Architectures: amd64 i386 armel armhf arm64
@@ -40,3 +39,4 @@ Codename: stretch
 Architectures: amd64 i386 armel armhf arm64
 Components: main
 SignWith: 1DA3AF6A79F7257A56D20FC65F11245D27E90E29
+
