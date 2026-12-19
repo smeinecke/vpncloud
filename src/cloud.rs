@@ -1114,6 +1114,18 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn handle_device_event(&mut self, buffers: &mut [MsgBuffer]) {
+        // HOT PATH
+        let count = try_fail!(self.device.read_batch(buffers), "Failed to read from device: {}");
+        for buffer in buffers.iter_mut().take(count) {
+            if let Err(e) = self.handle_interface_data(buffer) {
+                error!("{}", e);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
     fn handle_device_event(&mut self, buffer: &mut MsgBuffer) {
         // HOT PATH
         try_fail!(self.device.read(buffer), "Failed to read from device: {}");
@@ -1174,7 +1186,12 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
                     #[cfg(not(target_os = "linux"))]
                     self.handle_socket_event(&mut buffer);
                 }
-                WaitResult::Device => self.handle_device_event(&mut buffer),
+                WaitResult::Device => {
+                    #[cfg(target_os = "linux")]
+                    self.handle_device_event(&mut batch_buffers);
+                    #[cfg(not(target_os = "linux"))]
+                    self.handle_device_event(&mut buffer);
+                }
             }
             if self.next_housekeep < TS::now() {
                 // COLD PATH
@@ -1237,6 +1254,14 @@ impl<P: Protocol> GenericCloud<MockDevice, P, MockSocket, MockTimeSource> {
         self.flush_sends();
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn trigger_device_event(&mut self) {
+        let mut buffers: Vec<MsgBuffer> = (0..RECV_BATCH_SIZE).map(|_| MsgBuffer::new(SPACE_BEFORE)).collect();
+        self.handle_device_event(&mut buffers);
+        self.flush_sends();
+    }
+
+    #[cfg(not(target_os = "linux"))]
     pub fn trigger_device_event(&mut self) {
         let mut buffer = MsgBuffer::new(SPACE_BEFORE);
         self.handle_device_event(&mut buffer);

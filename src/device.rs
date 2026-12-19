@@ -18,6 +18,22 @@ use std::{
 use crate::{crypto, error::Error, util::MsgBuffer};
 
 static TUNSETIFF: libc::c_ulong = 1074025674;
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+static TUNSETOFFLOAD: libc::c_ulong = 0x4004_54d0;
+
+/// Maximum segments a single GSO superframe is split into.
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+const OFFLOAD_SPLIT_BUFS: usize = 128;
+/// Size of each split scratch buffer. Segments larger than this (jumbo GRO)
+/// cause the whole superframe to be dropped.
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+const OFFLOAD_SPLIT_BUF_SIZE: usize = 16 * 1024;
+/// virtio-net GSO type for unsegmented frames.
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
+/// virtio-net flag marking a frame that needs checksum completion (CHECKSUM_PARTIAL).
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -129,14 +145,55 @@ pub trait Device: AsRawFd {
     /// This method will return an error if the underlying read call fails.
     fn write(&mut self, buffer: &mut MsgBuffer) -> Result<(), Error>;
 
+    /// Fills `buffers` with packets/frames until the device queue is empty or
+    /// all buffers are used.
+    ///
+    /// Returns the number of buffers filled. The default implementation reads a
+    /// single packet; implementations may override this to drain the queue.
+    ///
+    /// # Errors
+    /// This method will return an error if the underlying read call fails.
+    fn read_batch(&mut self, buffers: &mut [MsgBuffer]) -> Result<usize, Error> {
+        if buffers.is_empty() {
+            return Ok(0);
+        }
+        match self.read(&mut buffers[0]) {
+            Ok(()) => Ok(1),
+            Err(e) => Err(e),
+        }
+    }
+
     fn get_ip(&self) -> Result<Ipv4Addr, Error>;
 }
 
 /// Represents a tun/tap device
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+struct OffloadState {
+    /// Scratch packet slots that a GSO superframe is split into.
+    batch: Vec<Vec<u8>>,
+    /// Segment lengths produced by the split.
+    sizes: Vec<usize>,
+    /// Segments that did not fit into the caller's batch and are delivered later.
+    pending: VecDeque<Box<[u8]>>,
+}
+
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+impl OffloadState {
+    fn new() -> Self {
+        Self {
+            batch: vec![vec![0u8; OFFLOAD_SPLIT_BUF_SIZE]; OFFLOAD_SPLIT_BUFS],
+            sizes: vec![0usize; OFFLOAD_SPLIT_BUFS],
+            pending: VecDeque::new()
+        }
+    }
+}
+
 pub struct TunTapDevice {
     fd: File,
     ifname: String,
     type_: Type,
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    offload_state: Option<OffloadState>,
 }
 
 impl TunTapDevice {
@@ -158,24 +215,98 @@ impl TunTapDevice {
     #[allow(clippy::useless_conversion)]
     pub fn new(ifname: &str, type_: Type, path: Option<&str>) -> io::Result<Self> {
         let path = path.unwrap_or_else(|| Self::default_path(type_));
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+        {
+            return Self::create_linux(ifname, type_, path);
+        }
+        #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
+        {
+            let fd = fs::OpenOptions::new().read(true).write(true).open(path)?;
+            let flags = match type_ {
+                Type::Tun => libc::IFF_TUN | libc::IFF_NO_PI,
+                Type::Tap => libc::IFF_TAP | libc::IFF_NO_PI,
+            };
+            let mut ifreq = IfReq::new(ifname)?;
+            ifreq.data.flags = flags as libc::c_short;
+            let res = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF.try_into().unwrap(), &mut ifreq) };
+            match res {
+                0 => {
+                    let mut ifname = String::with_capacity(32);
+                    let mut cursor = Cursor::new(ifreq.ifr_name);
+                    cursor.read_to_string(&mut ifname)?;
+                    ifname = ifname.trim_end_matches('\0').to_owned();
+                    Ok(Self { fd, ifname, type_ })
+                }
+                _ => Err(IoError::last_os_error()),
+            }
+        }
+    }
+
+    /// Opens and attaches a tun/tap device, optionally with virtio-net headers.
+    ///
+    /// Returns the file descriptor, the resolved interface name and whether
+    /// `IFF_VNET_HDR` ended up active on this attachment. When `try_vnet` is
+    /// true but the kernel rejects the flag, the attach is retried without it.
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    fn open_and_attach(path: &str, ifname: &str, type_: Type, try_vnet: bool) -> io::Result<(File, String, bool)> {
         let fd = fs::OpenOptions::new().read(true).write(true).open(path)?;
-        let flags = match type_ {
+        // The event loop drains the device until the queue is empty, which
+        // requires a non-blocking descriptor.
+        let old = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        if old != -1 {
+            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, old | libc::O_NONBLOCK) };
+        }
+        let base = match type_ {
             Type::Tun => libc::IFF_TUN | libc::IFF_NO_PI,
             Type::Tap => libc::IFF_TAP | libc::IFF_NO_PI,
-        };
+        } as libc::c_int;
         let mut ifreq = IfReq::new(ifname)?;
-        ifreq.data.flags = flags as libc::c_short;
-        let res = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF.try_into().unwrap(), &mut ifreq) };
-        match res {
-            0 => {
-                let mut ifname = String::with_capacity(32);
-                let mut cursor = Cursor::new(ifreq.ifr_name);
-                cursor.read_to_string(&mut ifname)?;
-                ifname = ifname.trim_end_matches('\0').to_owned();
-                Ok(Self { fd, ifname, type_ })
+        let mut vnet_hdr = try_vnet;
+        loop {
+            ifreq.data.flags = (base | if vnet_hdr { libc::IFF_VNET_HDR as libc::c_int } else { 0 }) as libc::c_short;
+            let res = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF, &mut ifreq) };
+            if res == 0 {
+                break;
             }
-            _ => Err(IoError::last_os_error()),
+            let err = IoError::last_os_error();
+            if !vnet_hdr {
+                return Err(err);
+            }
+            vnet_hdr = false;
         }
+        let mut name = String::with_capacity(32);
+        Cursor::new(ifreq.ifr_name).read_to_string(&mut name)?;
+        Ok((fd, name.trim_end_matches('\0').to_owned(), vnet_hdr))
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    fn create_linux(ifname: &str, type_: Type, path: &str) -> io::Result<Self> {
+        let (mut fd, mut ifname, mut vnet_hdr) = Self::open_and_attach(path, ifname, type_, type_ == Type::Tun)?;
+        let mut offload_state = None;
+        if vnet_hdr {
+            // TUN_F_CSUM and the TCP offloads are required when IFF_VNET_HDR is
+            // set, so a failure here falls back to a plain device. USO needs
+            // kernel >= 6.2 and is enabled best-effort on top.
+            let tcp_offloads = libc::TUN_F_CSUM | libc::TUN_F_TSO4 | libc::TUN_F_TSO6;
+            if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETOFFLOAD, tcp_offloads as libc::c_uint) } == 0 {
+                let udp_offloads = tcp_offloads | libc::TUN_F_USO4 | libc::TUN_F_USO6;
+                let udp_gso = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETOFFLOAD, udp_offloads as libc::c_uint) == 0 };
+                info!("Enabled virtio-net offload on {} (UDP GSO: {})", ifname, udp_gso);
+                offload_state = Some(OffloadState::new());
+            } else {
+                let (fd2, ifname2, _) = Self::open_and_attach(path, &ifname, type_, false)?;
+                fd = fd2;
+                ifname = ifname2;
+                vnet_hdr = false;
+            }
+        }
+        if type_ == Type::Tun && !vnet_hdr {
+            // The offload mask is device-wide state; clear it so a persistent
+            // device left over from an offload-enabled process cannot feed us
+            // superframes we did not ask for.
+            unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETOFFLOAD, 0) };
+        }
+        Ok(Self { fd, ifname, type_, offload_state })
     }
 
     /// Returns the default device path for a given type
@@ -186,7 +317,7 @@ impl TunTapDevice {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "android")]
     #[inline]
     fn correct_data_after_read(&mut self, _buffer: &mut MsgBuffer) {}
 
@@ -302,6 +433,17 @@ impl Device for TunTapDevice {
         &self.ifname
     }
 
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    fn read(&mut self, buffer: &mut MsgBuffer) -> Result<(), Error> {
+        // Shares the batch path so leftover superframe segments stay ordered.
+        match self.read_batch(std::slice::from_mut(buffer)) {
+            Ok(0) => Err(Error::DeviceIo("Read error", IoError::from(io::ErrorKind::WouldBlock))),
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
     fn read(&mut self, buffer: &mut MsgBuffer) -> Result<(), Error> {
         buffer.clear();
         let read = self.fd.read(buffer.buffer()).map_err(|e| Error::DeviceIo("Read error", e))?;
@@ -310,6 +452,145 @@ impl Device for TunTapDevice {
         Ok(())
     }
 
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    fn read_batch(&mut self, buffers: &mut [MsgBuffer]) -> Result<usize, Error> {
+        // HOT PATH
+        let mut n = 0;
+        if self.offload_state.is_none() {
+            while n < buffers.len() {
+                buffers[n].clear();
+                match self.fd.read(buffers[n].buffer()) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        buffers[n].set_length(read);
+                        n += 1;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted => break,
+                    Err(e) if n > 0 => {
+                        error!("Error reading from device: {}", e);
+                        break;
+                    }
+                    Err(e) => return Err(Error::DeviceIo("Read error", e)),
+                }
+            }
+            return Ok(n);
+        }
+        let state = self.offload_state.as_mut().unwrap();
+        while n < buffers.len() {
+            if let Some(seg) = state.pending.pop_front() {
+                buffers[n].clear();
+                buffers[n].clone_from(&seg);
+                n += 1;
+                continue;
+            }
+            // Read one virtio-net superframe: the header lands in `hdr_buf`,
+            // the frame lands directly in the caller's buffer.
+            buffers[n].clear();
+            let mut hdr_buf = [0u8; tun_rs::VIRTIO_NET_HDR_LEN];
+            let read = {
+                let frame_buf = buffers[n].buffer();
+                let iov = [
+                    libc::iovec { iov_base: hdr_buf.as_mut_ptr().cast(), iov_len: hdr_buf.len() },
+                    libc::iovec { iov_base: frame_buf.as_mut_ptr().cast(), iov_len: frame_buf.len() },
+                ];
+                unsafe { libc::readv(self.fd.as_raw_fd(), iov.as_ptr(), iov.len() as libc::c_int) }
+            };
+            if read < 0 {
+                let e = IoError::last_os_error();
+                match e.kind() {
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => break,
+                    _ if n > 0 => {
+                        error!("Error reading from device: {}", e);
+                        break;
+                    }
+                    _ => return Err(Error::DeviceIo("Read error", e)),
+                }
+            }
+            let read = read as usize;
+            if read <= tun_rs::VIRTIO_NET_HDR_LEN {
+                warn!("Ignoring short virtio-net frame of {} bytes", read);
+                continue;
+            }
+            let frame_len = read - tun_rs::VIRTIO_NET_HDR_LEN;
+            let hdr = match tun_rs::VirtioNetHdr::decode(&hdr_buf) {
+                Ok(hdr) => hdr,
+                Err(e) => {
+                    warn!("Ignoring undecodable virtio-net header: {}", e);
+                    continue;
+                }
+            };
+            if hdr.gso_type == VIRTIO_NET_HDR_GSO_NONE {
+                buffers[n].set_length(frame_len);
+                if hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0 {
+                    crate::payload::fix_partial_checksum(buffers[n].message_mut(), hdr.csum_start, hdr.csum_offset);
+                }
+                n += 1;
+                continue;
+            }
+            // GSO superframe: split into the scratch buffers, then distribute
+            // the segments over the remaining caller buffers and the queue.
+            let segments = {
+                let frame = &mut buffers[n].buffer()[..frame_len];
+                tun_rs::DeviceImpl::handle_virtio_read(hdr, frame, &mut state.batch, &mut state.sizes, 0)
+            };
+            match segments {
+                Ok(count) => {
+                    debug!("Split GSO superframe of {} bytes into {} segments", frame_len, count);
+                    for i in 0..count {
+                        let seg = &mut state.batch[i][..state.sizes[i]];
+                        crate::payload::fix_ipv4_checksums(seg);
+                        if n < buffers.len() {
+                            buffers[n].clear();
+                            buffers[n].clone_from(seg);
+                            n += 1;
+                        } else {
+                            state.pending.push_back(seg.to_vec().into_boxed_slice());
+                        }
+                    }
+                }
+                Err(e) => warn!("Dropping unsplittable GSO superframe: {}", e),
+            }
+        }
+        Ok(n)
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    fn write(&mut self, buffer: &mut MsgBuffer) -> Result<(), Error> {
+        self.correct_data_before_write(buffer);
+        let written = if self.offload_state.is_some() {
+            let hdr_buf = [0u8; tun_rs::VIRTIO_NET_HDR_LEN];
+            let msg = buffer.message();
+            let iov = [
+                libc::iovec { iov_base: hdr_buf.as_ptr() as *mut libc::c_void, iov_len: hdr_buf.len() },
+                libc::iovec { iov_base: msg.as_ptr() as *mut libc::c_void, iov_len: msg.len() },
+            ];
+            match unsafe { libc::writev(self.fd.as_raw_fd(), iov.as_ptr(), iov.len() as libc::c_int) } {
+                -1 => Err(IoError::last_os_error()),
+                w if w as usize != msg.len() + hdr_buf.len() => {
+                    Err(IoError::new(io::ErrorKind::WriteZero, "short write to device"))
+                }
+                _ => Ok(()),
+            }
+        } else {
+            match self.fd.write(buffer.message()) {
+                Ok(w) if w == buffer.len() => Ok(()),
+                Ok(_) => Err(IoError::new(io::ErrorKind::WriteZero, "short write to device")),
+                Err(e) => Err(e),
+            }
+        };
+        match written {
+            // A full device queue tail-drops the packet; blocking here would
+            // stall the whole event loop on local congestion.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                debug!("Dropping packet, device queue is full");
+                Ok(())
+            }
+            Err(e) => Err(Error::DeviceIo("Write error", e)),
+            Ok(()) => Ok(()),
+        }
+    }
+
+    #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
     fn write(&mut self, buffer: &mut MsgBuffer) -> Result<(), Error> {
         self.correct_data_before_write(buffer);
         match self.fd.write_all(buffer.message()) {
