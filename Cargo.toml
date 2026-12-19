@@ -15,7 +15,7 @@ toolchain = "1.96.0"
 upx_version = "4.2.2"
 
 [dependencies]
-chrono = { version = "0.4", features = ["std", "clock"], default-features = false}
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 clap_complete = "4.5"
 serde = { version = "1.0", features = ["derive"] }
