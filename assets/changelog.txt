@@ -1,3 +1,27 @@
+vpncloud (2.4.2) stable; urgency=medium
+
+ * [fixed] Exit nonzero when the websocket proxy connection is lost
+   instead of stalling as a CLOSE-WAIT zombie; the websocket socket is
+   nonblocking so control frames cannot stall the event loop, TCP
+   keepalive detects silently dead proxy hosts in about a minute,
+   malformed datagrams are dropped per-frame and the write buffer is
+   bounded instead of growing memory without limit
+ * [fixed] Publish updated node info and reconnect peers when detected
+   local addresses change; peer-learned addresses now expire after 10
+   minutes instead of accumulating forever
+ * [fixed] Rate-limit repeated crypto init failure log messages and drop
+   packets from loopback source addresses before handshake processing
+ * [fixed] get_ip() falls back to IPv6 when the host has no IPv4 route
+ * [added] mtu option to override the auto-derived device MTU; invalid
+   explicit values fail startup
+ * [changed] Replaced the unmaintained daemonize, chrono and igd
+   dependencies - daemonizing now uses an explicit fork/privdrop
+   implementation with a readiness pipe, so service managers no longer
+   race the pid file or miss startup failures
+ * [fixed] Builds without the nat feature compile again
+
+ -- Stefan Meinecke <meinecke@greensec.de>  Sat, 19 Dec 2026 18:31:00 +0100
+
 vpncloud (2.4.1) stable; urgency=medium
 
  * [fixed] Keep ws-proxy connections alive when forwarding to an
