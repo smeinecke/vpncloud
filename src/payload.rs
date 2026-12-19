@@ -126,7 +126,9 @@ impl Protocol for Packet {
                 let dst = Address::read_from_fixed(&data[24..], 16)?;
                 Ok((src, dst))
             }
-            _ => Err(Error::Parse("Invalid IP protocol version")),
+            _ => Err(Error::Parse(
+                "Invalid IP protocol version (check that every node uses the same device type: tun vs tap)",
+            )),
         }
     }
 }
@@ -159,9 +161,10 @@ fn decode_invalid_packet() {
     ])
     .is_ok());
     // no data
-    assert!(Packet::parse(&[]).is_err());
-    // wrong version
-    assert!(Packet::parse(&[0x20]).is_err());
+    assert_eq!(Packet::parse(&[]).unwrap_err().to_string(), "Parse error: Empty header");
+    // wrong version gets the tun/tap mismatch hint (#34)
+    let err = Packet::parse(&[0x20]).unwrap_err().to_string();
+    assert!(err.contains("tun vs tap"), "missing hint in: {}", err);
     // truncated ipv4
     assert!(Packet::parse(&[0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 192, 168, 1, 1, 192, 168, 1]).is_err());
     // truncated ipv6
