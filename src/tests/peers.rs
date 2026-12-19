@@ -119,6 +119,21 @@ fn reconnect_after_timeout() {
 }
 
 #[test]
+fn short_peer_timeout_housekeep() {
+    // peer_timeout < 120 exercises the broadcast interval computation
+    // (min_peer_timeout / 2 - 60) that panicked upstream (#384)
+    let config = Config { peer_timeout: 20, ..Config::default() };
+    let mut sim = TapSimulator::new();
+    let node1 = sim.add_node(false, &config);
+    let node2 = sim.add_node(false, &config);
+
+    sim.connect(node1, node2);
+    sim.simulate_time(60);
+    assert!(sim.is_connected(node1, node2));
+    assert!(sim.is_connected(node2, node1));
+}
+
+#[test]
 fn republish_on_address_change() {
     let config = Config::default();
     let mut sim = TapSimulator::new();
