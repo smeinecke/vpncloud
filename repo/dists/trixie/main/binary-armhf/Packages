@@ -1,17 +1,17 @@
 Package: vpncloud
-Version: 2.4.1-1
+Version: 2.4.2-1
 Architecture: armhf
 Homepage: https://vpncloud.ddswd.de
 Maintainer: Dennis Schwerdel <schwerdel@googlemail.com>
-Installed-Size: 3634
+Installed-Size: 3943
 Depends: libc6 (>= 2.23), libgcc1 (>= 1:6.0.1)
 Priority: optional
 Section: net
-Filename: pool/main/v/vpncloud/vpncloud_2.4.1-1_armhf.deb
-Size: 1171020
-SHA256: a76d62705f9a3a50c11753e6130b5a85d2f348a90f1b09fb5729ca867b133c14
-SHA1: 1a0d2213d1d3815e1807f28f35909986f5725979
-MD5sum: e0b4097d1d3937a1b25f6d9c0c78d910
+Filename: pool/main/v/vpncloud/vpncloud_2.4.2-1_armhf.deb
+Size: 1255372
+SHA256: e3f9ac889b54988a4334e68078dd77d17d560897e4ccef77be03365ddd7d8a7e
+SHA1: 111d14a3048fd22cb52946600aadefe4e15ccaab
+MD5sum: 1650c6becbaf35f9e0de03c8b800347c
 Description: Peer-to-peer VPN
  VpnCloud is a high performance peer-to-peer mesh VPN over UDP supporting strong
  encryption,
