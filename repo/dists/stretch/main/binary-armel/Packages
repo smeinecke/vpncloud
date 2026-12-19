@@ -1,0 +1,27 @@
+Package: vpncloud
+Version: 2.4.0-1~stretch
+Architecture: armel
+Homepage: https://vpncloud.ddswd.de
+Maintainer: Dennis Schwerdel <schwerdel@googlemail.com>
+Installed-Size: 1212
+Depends: 
+Priority: optional
+Section: net
+Filename: pool/main/v/vpncloud/vpncloud_2.4.0-1~stretch_armel.deb
+Size: 1176530
+SHA256: bc26e7d446f72d7e7a77084380bac4e34e8878ee471ad4540880500f8722e26c
+SHA1: 0820cd7ffaabb0c44ee93ccc28e219379d2fc1ee
+MD5sum: 26c6465b61210ca261457a720b154cfc
+Description: Peer-to-peer VPN
+ VpnCloud is a high performance peer-to-peer mesh VPN over UDP supporting strong
+ encryption,
+  NAT traversal and a simple configuration. It establishes a fully-meshed
+ self-healing VPN
+  network in a peer-to-peer manner with strong end-to-end encryption based on
+ elliptic curve
+  keys and AES-256. VpnCloud creates a virtual network interface on the host and
+ forwards all
+  received data via UDP to the destination. It can work on TUN devices (IP
+ based) and TAP
+  devices (Ethernet based).
+
