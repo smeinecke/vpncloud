@@ -169,8 +169,13 @@ fn setup_device(config: &Config) -> TunTapDevice {
     );
     info!("Opened device {}", device.ifname());
     config.call_hook("device_setup", vec![("IFNAME", device.ifname())], true);
-    if let Err(err) = device.set_mtu(None) {
-        error!("Error setting optimal MTU on {}: {}", device.ifname(), err);
+    match config.mtu {
+        Some(mtu) => try_fail!(device.set_mtu(Some(mtu)), "Failed to set MTU {} on {}: {}", mtu, device.ifname()),
+        None => {
+            if let Err(err) = device.set_mtu(None) {
+                error!("Error setting optimal MTU on {}: {}", device.ifname(), err);
+            }
+        }
     }
     if let Some(ip) = &config.ip {
         let (ip, netmask) = try_fail!(parse_ip_netmask(ip), "Invalid ip address given: {}");

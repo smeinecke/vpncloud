@@ -16,6 +16,7 @@ pub const DEFAULT_PORT: u16 = 3210;
 pub struct Config {
     pub device_type: Type,
     pub device_name: String,
+    pub mtu: Option<usize>,
     pub device_path: Option<String>,
     pub fix_rp_filter: bool,
 
@@ -55,6 +56,7 @@ impl Default for Config {
         Config {
             device_type: Type::Tun,
             device_name: "vpncloud%d".to_string(),
+            mtu: None,
             device_path: None,
             fix_rp_filter: false,
             ip: None,
@@ -103,6 +105,9 @@ impl Config {
             }
             if let Some(val) = device.fix_rp_filter {
                 self.fix_rp_filter = val;
+            }
+            if let Some(val) = device.mtu {
+                self.mtu = Some(val);
             }
         }
         if let Some(val) = file.ip {
@@ -212,6 +217,9 @@ impl Config {
         if args.fix_rp_filter {
             self.fix_rp_filter = true;
         }
+        if let Some(val) = args.mtu {
+            self.mtu = Some(val);
+        }
         if let Some(val) = args.ip {
             self.ip = Some(val);
         }
@@ -318,6 +326,7 @@ impl Config {
                 path: self.device_path,
                 type_: Some(self.device_type),
                 fix_rp_filter: Some(self.fix_rp_filter),
+                mtu: self.mtu,
             }),
             crypto: self.crypto,
             group: self.group,
@@ -426,6 +435,10 @@ pub struct Args {
     /// Name of the virtual device
     #[arg(short, long)]
     pub device: Option<String>,
+
+    /// Set the MTU on the virtual device instead of deriving it from the default interface
+    #[arg(long)]
+    pub mtu: Option<usize>,
 
     /// The port number (or ip:port) on which to listen for data
     #[arg(short, long)]
@@ -594,6 +607,7 @@ pub struct ConfigFileDevice {
     pub name: Option<String>,
     pub path: Option<String>,
     pub fix_rp_filter: Option<bool>,
+    pub mtu: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Default)]
@@ -686,7 +700,8 @@ statsd:
                 type_: Some(Type::Tun),
                 name: Some("vpncloud%d".to_string()),
                 path: Some("/dev/net/tun".to_string()),
-                fix_rp_filter: None
+                fix_rp_filter: None,
+                mtu: None
             }),
             ip: Some("10.0.1.1/16".to_string()),
             advertise_addresses: Some(vec!["192.168.0.1".to_string(), "192.168.1.1".to_string()]),
@@ -746,6 +761,7 @@ fn config_merge() {
             name: Some("vpncloud%d".to_string()),
             path: None,
             fix_rp_filter: None,
+            mtu: None,
         }),
         ip: None,
         advertise_addresses: Some(vec![]),
@@ -842,6 +858,7 @@ fn config_merge() {
         Config {
             device_type: Type::Tap,
             device_name: "vpncloud0".to_string(),
+            mtu: None,
             device_path: Some("/dev/null".to_string()),
             fix_rp_filter: false,
             ip: None,

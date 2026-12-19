@@ -13,6 +13,7 @@ This project follows [semantic versioning](http://semver.org).
 - [changed] Replaced unmaintained `daemonize` dependency with `libc::daemon`, `privdrop` and explicit pid file locking (upstream issue dswd/vpncloud#394)
 - [changed] Replaced `igd` with maintained `igd-next` for UPnP port forwarding (upstream issue dswd/vpncloud#322)
 - [fixed] Builds without the `nat` feature (`--no-default-features`) compile again - the port-forwarding stub missed the IP getters used by the cloud
+- [added] `mtu` option (`--mtu` / `device.mtu` in the config file) to override the auto-derived device MTU; an invalid explicit value now fails startup (upstream issue dswd/vpncloud#249)
 
 ### v2.4.1 (2026-12-19)
 

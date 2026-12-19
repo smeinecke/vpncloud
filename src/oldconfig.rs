@@ -24,6 +24,7 @@ pub struct OldConfigFile {
     pub device_name: Option<String>,
     #[serde(alias = "device-path")]
     pub device_path: Option<String>,
+    pub mtu: Option<usize>,
     pub ifup: Option<String>,
     pub ifdown: Option<String>,
     pub crypto: Option<OldCryptoMethod>,
@@ -104,6 +105,7 @@ impl OldConfigFile {
                 name: self.device_name,
                 path: self.device_path,
                 type_: self.device_type,
+                mtu: self.mtu,
             }),
             group: self.group,
             ifdown: self.ifdown,
