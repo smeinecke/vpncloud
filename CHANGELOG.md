@@ -4,6 +4,9 @@ This project follows [semantic versioning](http://semver.org).
 
 ### UNRELEASED
 
+- [fixed] Prefer the most recently refreshed claim when equal-length claims compete, and drop competing cached resolutions when new claims arrive - a restarted node's fresh claim now wins immediately instead of blackholing traffic until the dead endpoint's 300s timeout (#37)
+- [fixed] Gossip node info at the next housekeep tick when a peer connects instead of waiting for the periodic interval - mesh propagation after a join is now seconds per hop (#37)
+
 ### v2.4.2 (2026-12-19)
 
 - [fixed] Exit with non-zero status when the websocket proxy connection is lost instead of stalling as a CLOSE-WAIT zombie - a supervisor with `Restart=on-failure` (shipped in `vpncloud@.service`) reconnects with a fresh handshake. The websocket socket is now nonblocking so control frames can no longer stall the event loop (#36)

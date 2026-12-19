@@ -216,11 +216,10 @@ kill -0 "$PROXY_PID" || fail "ws: proxy exited early"
 start_node ns1 node1w --type tun --device vpn7 --ip 10.7.0.1/24 \
     --listen ws://$U2:8080 --peer $U3:$N --password test123 --no-port-forwarding
 WSC_PID=$LAST_PID
-# node3 persists through the proxy restart; --peer-timeout 20 bounds the stale
-# claim window for the restart check below (default 300s is the production
-# bound - the restarted client is a new node at a new proxy-side port).
+# node3 persists through the proxy restart at the default peer timeout, so
+# the restart check below exercises the production claim-expiry bound.
 start_node ns3 node3w --type tun --device vpn7 --ip 10.7.0.2/24 \
-    --listen $U3:$N --peer-timeout 20 --password test123 --no-port-forwarding
+    --listen $U3:$N --password test123 --no-port-forwarding
 wait_ping ns1 10.7.0.2 30 || fail "ws: tunnel ping failed through proxy"
 record "ws: tunnel established through proxy"
 
@@ -238,14 +237,15 @@ record "ws: client exits nonzero when the proxy dies"
 
 # a fresh proxy + client restores the tunnel through a new handshake. The
 # restarted client gets a NEW proxy-side UDP port, so node3 sees a new node
-# claiming the same addresses - the stale claim wins until the dead peer entry
-# expires at the peer timeout set above.
+# claiming the same addresses - the fresher claim must win immediately and
+# peer-join gossip must propagate the new endpoint without waiting for the
+# periodic schedule (#37).
 ip netns exec ns2 vpncloud ws-proxy --listen $U2:8080 >/wsproxy.log 2>&1 &
 PROXY_PID=$!; PIDS="$PIDS $PROXY_PID"
 sleep 2
 start_node ns1 node1w --type tun --device vpn7 --ip 10.7.0.1/24 \
     --listen ws://$U2:8080 --peer $U3:$N --password test123 --no-port-forwarding
-wait_ping ns1 10.7.0.2 60 || fail "ws: ping did not recover after proxy+client restart"
+wait_ping ns1 10.7.0.2 30 || fail "ws: ping did not recover after proxy+client restart"
 record "ws: fresh handshake restores tunnel after restart"
 killall_nodes
 

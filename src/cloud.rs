@@ -823,6 +823,12 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
                 },
             );
             self.update_peer_info(addr, Some(info))?;
+            // Gossip the new peer immediately at the next housekeep tick
+            // instead of waiting up to the full periodic interval - rapid
+            // propagation matters most when a restarted node rejoins the mesh
+            // under a new endpoint. Join storms still coalesce into one
+            // broadcast per tick.
+            self.next_peers = TS::now();
         } else {
             error!("No init for new peer {}", addr_nice(addr));
         }

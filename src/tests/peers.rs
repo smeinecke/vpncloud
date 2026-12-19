@@ -134,6 +134,26 @@ fn short_peer_timeout_housekeep() {
 }
 
 #[test]
+fn peer_join_triggers_immediate_gossip() {
+    let config = Config::default();
+    let mut sim = TapSimulator::new();
+    let node1 = sim.add_node(false, &config);
+    let node2 = sim.add_node(false, &config);
+    let node3 = sim.add_node(false, &config);
+
+    sim.connect(node1, node2);
+    sim.simulate_all_messages();
+    assert_eq!(0, sim.message_count());
+
+    // A new peer joining must schedule a node info broadcast at the next
+    // housekeep tick instead of waiting for the periodic interval.
+    sim.connect(node1, node3);
+    sim.simulate_all_messages();
+    sim.trigger_node_housekeep(node1);
+    assert!(sim.message_count() >= 2, "no immediate gossip after peer join");
+}
+
+#[test]
 fn learned_addresses_expire() {
     let config = Config::default();
     let mut sim = TapSimulator::new();

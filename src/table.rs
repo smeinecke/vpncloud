@@ -48,6 +48,16 @@ impl<TS: TimeSource> ClaimTable<TS> {
 
     pub fn set_claims(&mut self, peer: SocketAddr, mut claims: RangeList) {
         let mut removed_claim = false;
+        // Announced claims may take over addresses resolved to another peer:
+        // drop competing cache entries so lookups re-resolve through the
+        // freshest claim instead of serving a stale (possibly dead) endpoint.
+        // This must run before the dedup loop consumes `claims` because a
+        // refreshed claim can be fresher than the cached winner too.
+        for (addr, entry) in self.cache.iter_mut() {
+            if entry.peer != peer && claims.iter().any(|r| r.matches(*addr)) {
+                entry.timeout = 0;
+            }
+        }
         for entry in &mut self.claims {
             if entry.peer == peer {
                 let pos = claims.iter().position(|r| r == &entry.claim);
@@ -93,12 +103,20 @@ impl<TS: TimeSource> ClaimTable<TS> {
             return Some(entry.peer);
         }
         // COLD PATH
+        // Prefer the longest matching prefix; on ties prefer the most
+        // recently refreshed claim (its timeout is highest). A dead peer
+        // stops refreshing, so a live claim always wins the tie instead of
+        // blackholing traffic until the stale entry times out.
         let mut found = None;
-        let mut prefix_len = -1;
+        let mut best: (isize, Time) = (-1, 0);
         for entry in &self.claims {
-            if entry.claim.prefix_len as isize > prefix_len && entry.claim.matches(addr) {
+            if !entry.claim.matches(addr) {
+                continue;
+            }
+            let key = (entry.claim.prefix_len as isize, entry.timeout);
+            if key > best {
                 found = Some(entry);
-                prefix_len = entry.claim.prefix_len as isize;
+                best = key;
             }
         }
         if let Some(entry) = found {
@@ -179,6 +197,37 @@ mod tests {
         assert_eq!(Some(peer2), table.lookup(Address::from_str("10.1.2.3").unwrap()));
         assert_eq!(Some(peer1), table.lookup(Address::from_str("10.2.3.4").unwrap()));
         assert_eq!(None, table.lookup(Address::from_str("11.0.0.1").unwrap()));
+    }
+
+    #[test]
+    fn fresh_claim_wins_tie_over_stale_claim() {
+        MockTimeSource::set_time(1000);
+        let peer1 = addr("1.1.1.1:1");
+        let peer2 = addr("2.2.2.2:2");
+        let mut table = ClaimTable::<MockTimeSource>::new(300, 300);
+        // peer1 claims the prefix first (e.g. the endpoint that later dies)
+        table.set_claims(peer1, smallvec::smallvec![range("10.0.0.0/8")]);
+        let dst = Address::from_str("10.1.2.3").unwrap();
+        assert_eq!(Some(peer1), table.lookup(dst));
+        // A restarted node announces the same prefix later under a new
+        // endpoint: its claim is fresher and must win the tie immediately,
+        // including cached resolutions pointing at the stale endpoint.
+        MockTimeSource::set_time(1010);
+        table.set_claims(peer2, smallvec::smallvec![range("10.0.0.0/8")]);
+        assert_eq!(Some(peer2), table.lookup(dst));
+        // Equal-length claims from the same instant keep first-seen order
+        let mut table2 = ClaimTable::<MockTimeSource>::new(300, 300);
+        table2.set_claims(peer1, smallvec::smallvec![range("10.0.0.0/8")]);
+        table2.set_claims(peer2, smallvec::smallvec![range("10.0.0.0/8")]);
+        assert_eq!(Some(peer1), table2.lookup(dst));
+        // The stale endpoint refreshing its claim takes the tie back
+        MockTimeSource::set_time(1020);
+        table.set_claims(peer1, smallvec::smallvec![range("10.0.0.0/8")]);
+        assert_eq!(Some(peer1), table.lookup(dst));
+        // A longer prefix still beats a fresher shorter one
+        MockTimeSource::set_time(1030);
+        table.set_claims(peer2, smallvec::smallvec![range("10.1.0.0/16")]);
+        assert_eq!(Some(peer2), table.lookup(dst));
     }
 
     #[test]
