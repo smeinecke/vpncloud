@@ -115,10 +115,17 @@ runs every artifact under qemu-user; `release` creates the GitHub release;
 `apt-publish` pushes the debs to the `gh-pages` APT repo (Debian buster,
 bullseye, bookworm, trixie; Ubuntu jammy, noble; Debian stretch) via
 `smeinecke/apt-repo-action` using `version_by_filename` (`~codename` in
-the version segment). stretch gets special debs repacked from the musl
-static binaries (glibc 2.24 cannot run the GLIBC_2.28-linked regular
-build) with version suffix `~stretch`, which sorts below the plain
-revision so a dist-upgrade swaps to the glibc build.
+the version segment).
+
+The `stretch-deb` job repacks the musl static binaries into stretch debs
+(glibc 2.24 cannot run the GLIBC_2.28-linked regular build) with version
+suffix `~stretch`, which sorts below the plain revision so a
+dist-upgrade swaps to the glibc build. The repack must use `-Zxz`:
+modern dpkg-deb defaults to zstd, which dpkg 1.18 on stretch cannot
+unpack. The job installs each deb via `dpkg --unpack` inside
+`debian:stretch-slim` containers (foreign arches via qemu binfmt) and
+runs `vpncloud --version` - `dpkg -i` would fail on the systemd-less
+postinst, which is not what is being tested.
 
 reprepro names pool files from the deb control metadata, not the file
 name, so all suites share one pool file per version+arch. Deb builds are

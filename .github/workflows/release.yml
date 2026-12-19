@@ -63,6 +63,58 @@ jobs:
           name: static
           path: dist/
 
+  stretch-deb:
+    needs: [deb, static]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: static
+          path: static
+      - name: Repack static binaries for Debian stretch (glibc 2.24)
+        run: |
+          set -e
+          mkdir -p stretch-deb
+          for a in amd64 arm64 armel armhf; do
+            deb=$(echo dist/vpncloud_*_"$a".deb)
+            bin=$(echo static/vpncloud_*_static_"$a")
+            ver=$(dpkg-deb -f "$deb" Version)
+            rm -rf repack
+            dpkg-deb -R "$deb" repack
+            install -m 0755 "$bin" repack/usr/bin/vpncloud
+            sed -i "s/^Version: .*/Version: ${ver}~stretch/; /^Depends:/d; s/^Installed-Size: .*/Installed-Size: $(du -sk repack | cut -f1)/" repack/DEBIAN/control
+            # xz explicitly: modern dpkg defaults to zstd, which dpkg
+            # 1.18 on stretch cannot unpack
+            dpkg-deb -Zxz -b repack "stretch-deb/vpncloud_${ver}~stretch_${a}.deb"
+          done
+          rm -rf repack
+      - name: Register qemu binfmt for foreign-arch containers
+        run: docker run --privileged --rm tonistiigi/binfmt --install all
+      - name: Install test inside debian:stretch containers
+        run: |
+          set -e
+          # dpkg --unpack (not -i): it exercises the control.tar/data.tar
+          # parse that broke on zstd, without running the systemd-
+          # dependent postinst inside a bare container.
+          test_arch() {
+            docker run --rm --platform "$1" \
+              -v "$PWD/stretch-deb:/pkg" \
+              debian:stretch-slim sh -c \
+              "dpkg --unpack /pkg/vpncloud_*~stretch_$2.deb && /usr/bin/vpncloud --version"
+          }
+          test_arch linux/amd64 amd64
+          test_arch linux/arm64 arm64
+          test_arch linux/arm/v7 armhf
+          test_arch linux/arm/v5 armel
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb-stretch
+          path: stretch-deb/
+
   smoke-test:
     needs: [deb, static]
     runs-on: ubuntu-latest
@@ -109,7 +161,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [verify, deb, rpm, static, smoke-test]
+    needs: [verify, deb, rpm, static, smoke-test, stretch-deb]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -125,14 +177,14 @@ jobs:
           gh release create "$VERSION" \
             --title "VpnCloud $VERSION" \
             --generate-notes \
-            deb/*.deb rpm/*.rpm static/vpncloud_* \
+            deb/*.deb deb-stretch/*.deb rpm/*.rpm static/vpncloud_* \
           || gh release upload "$VERSION" \
-            deb/*.deb rpm/*.rpm static/vpncloud_* \
+            deb/*.deb deb-stretch/*.deb rpm/*.rpm static/vpncloud_* \
             --clobber
 
   apt-publish:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [release]
+    needs: [release, stretch-deb]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -144,8 +196,8 @@ jobs:
           path: dist
       - uses: actions/download-artifact@v4
         with:
-          name: static
-          path: static
+          name: deb-stretch
+          path: stretch-deb
       - name: Prepare per-distro filenames (version_by_filename needs ~codename in version segment)
         run: |
           mkdir -p apt-pkg
@@ -157,24 +209,7 @@ jobs:
               cp "$f" "apt-pkg/${name_ver}~${codename}_${arch}.deb"
             done
           done
-          # stretch (glibc 2.24) cannot run the buster-built binaries
-          # (GLIBC_2.28), so its debs carry the musl static binaries
-          # under a ~stretch version suffix instead. The suffix sorts
-          # below the plain revision, so a dist-upgrade to buster swaps
-          # cleanly to the glibc build.
-          for a in amd64 arm64 armel armhf; do
-            deb=$(echo dist/vpncloud_*_"$a".deb)
-            bin=$(echo static/vpncloud_*_static_"$a")
-            ver=$(dpkg-deb -f "$deb" Version)
-            rm -rf repack
-            dpkg-deb -R "$deb" repack
-            install -m 0755 "$bin" repack/usr/bin/vpncloud
-            sed -i "s/^Version: .*/Version: ${ver}~stretch/; /^Depends:/d; s/^Installed-Size: .*/Installed-Size: $(du -sk repack | cut -f1)/" repack/DEBIAN/control
-            # xz explicitly: modern dpkg defaults to zstd, which dpkg
-            # 1.18 on stretch cannot unpack
-            dpkg-deb -Zxz -b repack "apt-pkg/vpncloud_${ver}~stretch_${a}.deb"
-          done
-          rm -rf repack
+          cp stretch-deb/*.deb apt-pkg/
           ls apt-pkg/
       - name: Publish to Github pages APT repo
         uses: smeinecke/apt-repo-action@f7bfcf90edda137bd1c808863ae2bc24cea959df # v2.2.1
