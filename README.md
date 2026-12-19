@@ -1,9 +1,12 @@
 VpnCloud - Peer-to-Peer VPN
 ---------------------------
+![Release](https://img.shields.io/github/v/release/smeinecke/vpncloud)
 ![Checks](https://github.com/smeinecke/vpncloud/workflows/Checks/badge.svg?branch=master)
 ![Security audit](https://github.com/smeinecke/vpncloud/workflows/Security%20audit/badge.svg?branch=master)
 ![Integration Test](https://github.com/smeinecke/vpncloud/workflows/Integration%20Test/badge.svg?branch=master)
 ![Benchmarks](https://github.com/smeinecke/vpncloud/workflows/Benchmarks/badge.svg?branch=master)
+![Fuzzing](https://github.com/smeinecke/vpncloud/workflows/Fuzzing/badge.svg?branch=master)
+![License](https://img.shields.io/badge/license-GPL--3.0-blue)
 
 **VpnCloud** is a high performance peer-to-peer mesh VPN over UDP supporting strong encryption, NAT traversal and a simple configuration. It establishes a fully-meshed self-healing VPN network in a peer-to-peer manner with strong end-to-end encryption based on elliptic curve keys and AES-256. VpnCloud creates a virtual network interface on the host and forwards all received data via UDP to the destination. It can work on TUN devices (IP based) and TAP devices (Ethernet based).
 
