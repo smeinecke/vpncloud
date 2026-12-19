@@ -170,7 +170,9 @@ jobs:
             dpkg-deb -R "$deb" repack
             install -m 0755 "$bin" repack/usr/bin/vpncloud
             sed -i "s/^Version: .*/Version: ${ver}~stretch/; /^Depends:/d; s/^Installed-Size: .*/Installed-Size: $(du -sk repack | cut -f1)/" repack/DEBIAN/control
-            dpkg-deb -b repack "apt-pkg/vpncloud_${ver}~stretch_${a}.deb"
+            # xz explicitly: modern dpkg defaults to zstd, which dpkg
+            # 1.18 on stretch cannot unpack
+            dpkg-deb -Zxz -b repack "apt-pkg/vpncloud_${ver}~stretch_${a}.deb"
           done
           rm -rf repack
           ls apt-pkg/
