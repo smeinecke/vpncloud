@@ -1090,6 +1090,15 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
         let mut poll_error = false;
         self.config.call_hook("vpn_started", vec![("IFNAME", self.device.ifname())], true);
         loop {
+            // COLD PATH: a connection-oriented underlay (e.g. a websocket
+            // proxy connection) cannot recover once its connection dies.
+            // Exit so a supervisor (systemd Restart=on-failure) can start a
+            // fresh daemon with a new connection. Shutdown hooks, beacon
+            // cleanup and ifdown are skipped on purpose: there is no
+            // graceful peer shutdown over a dead underlay.
+            if let Some(err) = self.socket.fatal_error() {
+                fail!("Lost connection to network underlay: {}", err);
+            }
             // HOT PATH
             // While datagrams are staged for sending, the wait must not block:
             // it only probes for further work. Once the kernel has no more

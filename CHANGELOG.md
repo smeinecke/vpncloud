@@ -4,6 +4,7 @@ This project follows [semantic versioning](http://semver.org).
 
 ### UNRELEASED
 
+- [fixed] Exit with non-zero status when the websocket proxy connection is lost instead of stalling as a CLOSE-WAIT zombie - a supervisor with `Restart=on-failure` (shipped in `vpncloud@.service`) reconnects with a fresh handshake. The websocket socket is now nonblocking so control frames can no longer stall the event loop (#36)
 - [fixed] Rate-limit "Closing pending connection" log messages to once per minute per peer - a peer spamming failed crypto inits previously flooded the log (upstream issue dswd/vpncloud#313)
 - [changed] Replaced unmaintained `chrono` dependency with `jiff` for the log timestamp (upstream issue dswd/vpncloud#400)
 

@@ -65,6 +65,12 @@ pub trait Socket: AsRawFd + Sized {
     fn send(&mut self, data: &[u8], addr: SocketAddr) -> Result<usize, io::Error>;
     fn address(&self) -> Result<SocketAddr, io::Error>;
     fn create_port_forwarding(&self) -> Option<PortForwarding>;
+    /// Returns the latched terminal error of a connection-oriented socket, if
+    /// the underlay connection has permanently failed. Datagram sockets always
+    /// return `None`: their errors are per-operation and transient.
+    fn fatal_error(&self) -> Option<&io::Error> {
+        None
+    }
 }
 
 pub fn parse_listen(addr: &str, default_port: u16) -> SocketAddr {

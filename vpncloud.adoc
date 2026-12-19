@@ -531,6 +531,14 @@ specifying the websocket proxy via its *--listen* parameter
 (e.g. *--listen ws://example.com:3210*). Note that the websocket URL must start with
 *ws:\/\/*, not *http:\/\/*.
 
+A VpnCloud instance connected through a websocket proxy cannot recover when the
+connection to its proxy is lost, e.g. when the proxy is restarted. In that case
+the instance logs the loss and exits with a non-zero status. Run it under a
+supervisor that restarts it automatically - the shipped *vpncloud@.service*
+unit does this via *Restart=on-failure* - so that a fresh instance can establish
+a new proxy connection. Note that the shutdown hook, the final close message
+and *ifdown* are skipped on this fatal path.
+
 
 == HOOK SCRIPTS
 

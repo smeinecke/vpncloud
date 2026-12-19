@@ -10,6 +10,7 @@ use super::{
 };
 use byteorder::{NetworkEndian, ReadBytesExt, WriteBytesExt};
 use std::{
+    collections::VecDeque,
     io::{self, Cursor, Read, Write},
     net::{Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket},
     os::unix::io::{AsRawFd, RawFd},
@@ -114,18 +115,98 @@ pub fn run_proxy(listen: &str) -> Result<(), io::Error> {
     Ok(())
 }
 
+/// Maximum number of datagrams held between the websocket and the caller,
+/// similar to a kernel UDP receive queue. Frames beyond this are dropped.
+const MAX_INFLIGHT: usize = 128;
+
 pub struct ProxyConnection {
     addr: SocketAddr,
     socket: WebSocket<MaybeTlsStream<TcpStream>>,
+    dead: Option<io::Error>,
+    inflight: VecDeque<(SocketAddr, Vec<u8>)>,
 }
 
 impl ProxyConnection {
-    fn read_message(&mut self) -> Result<Vec<u8>, io::Error> {
+    /// Latches a terminal connection error and returns it for propagation.
+    /// Once set, every later socket operation fails with the same error.
+    fn die(&mut self, err: io::Error) -> io::Error {
+        let err = io::Error::new(err.kind(), err.to_string());
+        self.dead = Some(io::Error::new(err.kind(), err.to_string()));
+        err
+    }
+
+    fn dead_err(&self) -> io::Error {
+        let err = self.dead.as_ref().expect("dead_err on live socket");
+        io::Error::new(err.kind(), err.to_string())
+    }
+
+    /// Converts a websocket failure into a stream error: `WouldBlock` (no
+    /// complete frame buffered) stays a plain I/O error, everything else is
+    /// a terminal connection loss and gets latched.
+    fn ws_err(&mut self, err: tungstenite::Error) -> io::Error {
+        match err {
+            tungstenite::Error::Io(e) if e.kind() == io::ErrorKind::WouldBlock => e,
+            e => self.die(io::Error::new(io::ErrorKind::ConnectionAborted, e)),
+        }
+    }
+
+    /// Reads at most one datagram from the websocket without blocking.
+    /// Returns `Ok(None)` for handled control frames (Ping/Pong are answered
+    /// by tungstenite internally), `Err(WouldBlock)` when no complete frame
+    /// is buffered and `Err(dead)` once the connection is lost.
+    fn read_datagram(&mut self) -> Result<Option<Vec<u8>>, io::Error> {
+        if self.dead.is_some() {
+            return Err(self.dead_err());
+        }
+        match self.socket.read() {
+            Ok(Message::Binary(data)) => Ok(Some(data.to_vec())),
+            Ok(Message::Close(_)) => {
+                Err(self.die(io::Error::new(io::ErrorKind::ConnectionAborted, "websocket closed by peer")))
+            }
+            Ok(_) => Ok(None),
+            Err(e) => Err(self.ws_err(e)),
+        }
+    }
+
+    /// Drives queued protocol replies (pongs, close acks) to the stream.
+    /// A pending write that would block is left queued; later operations
+    /// flush it.
+    fn flush(&mut self) {
+        if self.dead.is_some() {
+            return;
+        }
+        if let Err(e) = self.socket.flush() {
+            let _ = self.ws_err(e);
+        }
+    }
+
+    /// Splits a raw websocket datagram into source address and payload.
+    /// Malformed frames are a per-datagram error, not a dead stream.
+    fn parse_datagram(data: &[u8]) -> Result<(SocketAddr, &[u8]), io::Error> {
+        let addr = read_addr(Cursor::new(data))?;
+        Ok((addr, &data[18..]))
+    }
+
+    /// Drains all complete websocket messages into the inflight queue.
+    /// Control frames are handled and skipped. Errors that are not a
+    /// `WouldBlock` propagate: stream-level failures are already latched by
+    /// `read_datagram`, malformed datagrams abort the drain only.
+    fn drain(&mut self) -> Result<(), io::Error> {
         loop {
-            if let Message::Binary(data) = io_error!(self.socket.read(), "Failed to read from ws proxy: {}")? {
-                return Ok(data.to_vec());
+            match self.read_datagram() {
+                Ok(Some(data)) => {
+                    let (src, payload) = Self::parse_datagram(&data)?;
+                    if self.inflight.len() < MAX_INFLIGHT {
+                        self.inflight.push_back((src, payload.to_vec()));
+                    }
+                }
+                Ok(None) => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
             }
         }
+        self.flush();
+        Ok(())
     }
 }
 
@@ -143,38 +224,252 @@ impl Socket for ProxyConnection {
         let parsed_url = io_error!(Url::parse(url), "Invalid URL {}: {}", url)?;
         let (mut socket, _) = io_error!(connect(parsed_url.as_str()), "Failed to connect to URL {}: {}", url)?;
         socket.get_mut().set_nodelay(true)?;
-        let addr = "0.0.0.0:0".parse::<SocketAddr>().unwrap();
-        let mut con = ProxyConnection { addr, socket };
-        let addr_data = con.read_message()?;
-        con.addr = read_addr(Cursor::new(&addr_data))?;
-        Ok(con)
+        // Initial handshake: one binary frame carrying the proxy's UDP
+        // forwarding address. The stream is still in blocking mode here.
+        let addr_data = loop {
+            match socket.read() {
+                Ok(Message::Binary(data)) => break data,
+                Ok(_) => continue,
+                Err(e) => return Err(io::Error::new(io::ErrorKind::Other, format!("Failed to read from ws proxy: {}", e))),
+            }
+        };
+        let addr = read_addr(Cursor::new(&addr_data))?;
+        // Nonblocking from here on: a blocking read could stall the whole
+        // single-threaded event loop (control frames would re-enter read()).
+        match socket.get_ref() {
+            MaybeTlsStream::Plain(stream) => stream.set_nonblocking(true)?,
+            _ => unimplemented!(),
+        }
+        Ok(ProxyConnection { addr, socket, dead: None, inflight: VecDeque::new() })
     }
 
     fn receive(&mut self, buffer: &mut MsgBuffer) -> Result<SocketAddr, io::Error> {
-        buffer.clear();
-        let data = self.read_message()?;
-        let addr = read_addr(Cursor::new(&data))?;
-        let payload = &data[18..];
-        if payload.len() > buffer.buffer().len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Message too big"));
+        // Single-datagram interface for non-Linux platforms; Linux uses the
+        // batched path. WouldBlock has to be waited out here.
+        loop {
+            self.drain()?;
+            if let Some((src, payload)) = self.inflight.pop_front() {
+                if payload.len() > buffer.buffer().len() {
+                    continue;
+                }
+                buffer.clear();
+                buffer.clone_from(&payload);
+                return Ok(src);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        buffer.clone_from(payload);
-        Ok(addr)
+    }
+
+    /// Drains all complete websocket messages into the inflight queue, then
+    /// serves up to `buffers.len()` datagrams from it without blocking.
+    fn receive_batch(&mut self, buffers: &mut [MsgBuffer], addrs: &mut [SocketAddr]) -> Result<usize, io::Error> {
+        self.drain()?;
+        let mut count = 0;
+        for (buf, addr) in buffers.iter_mut().zip(addrs.iter_mut()) {
+            let Some((src, payload)) = self.inflight.pop_front() else { break };
+            if payload.len() > buf.buffer().len() {
+                continue;
+            }
+            buf.clear();
+            buf.clone_from(&payload);
+            *addr = src;
+            count += 1;
+        }
+        Ok(count)
     }
 
     fn send(&mut self, data: &[u8], addr: SocketAddr) -> Result<usize, io::Error> {
+        if self.dead.is_some() {
+            return Err(self.dead_err());
+        }
         let mut msg = Vec::with_capacity(data.len() + 18);
         write_addr(addr, &mut msg)?;
         msg.write_all(data)?;
-        io_error!(self.socket.send(Message::binary(msg)), "Failed to write to ws proxy: {}")?;
-        Ok(data.len())
+        match self.socket.send(Message::binary(msg)) {
+            Ok(()) => Ok(data.len()),
+            // Nonblocking stream with a full send buffer: tungstenite keeps
+            // the frame queued and later socket operations flush it, so the
+            // datagram counts as sent like a UDP datagram in a full queue.
+            Err(tungstenite::Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => Ok(data.len()),
+            Err(e) => Err(self.ws_err(e)),
+        }
     }
 
     fn address(&self) -> Result<SocketAddr, io::Error> {
         Ok(self.addr)
     }
 
+    fn fatal_error(&self) -> Option<&io::Error> {
+        self.dead.as_ref()
+    }
+
     fn create_port_forwarding(&self) -> Option<PortForwarding> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, TcpListener};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const PEER: &str = "1.2.3.4:5000";
+
+    fn sa() -> SocketAddr {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    }
+
+    /// Spins up a real ws server on loopback that performs the handshake
+    /// (sends its forwarding address) and then runs `script`. Returns the
+    /// connect URL and the server thread.
+    fn ws_server(
+        script: impl FnOnce(WebSocket<TcpStream>) + Send + 'static,
+    ) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_nodelay(true).unwrap();
+            let mut ws = accept(stream).unwrap();
+            let mut frame = Vec::with_capacity(18);
+            write_addr(PEER.parse().unwrap(), &mut frame).unwrap();
+            ws.send(Message::binary(frame)).unwrap();
+            ws.flush().unwrap();
+            script(ws);
+        });
+        (format!("ws://127.0.0.1:{}", port), handle)
+    }
+
+    /// Runs `script(ws)` after the handshake and returns it plus the
+    /// ProxyConnection's learned address.
+    fn connect(
+        script: impl FnOnce(WebSocket<TcpStream>) + Send + 'static,
+    ) -> (ProxyConnection, thread::JoinHandle<()>) {
+        let (url, srv) = ws_server(script);
+        let con = ProxyConnection::listen(&url).unwrap();
+        assert_eq!(con.address().unwrap().port(), 5000);
+        (con, srv)
+    }
+
+    fn datagram(payload: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(18 + payload.len());
+        write_addr(PEER.parse().unwrap(), &mut frame).unwrap();
+        frame.write_all(payload).unwrap();
+        frame
+    }
+
+    /// Polls `receive_batch` until it fails or `timeout` elapses.
+    fn expect_death(con: &mut ProxyConnection, timeout: Duration) -> io::Error {
+        let mut bufs = [MsgBuffer::new(0), MsgBuffer::new(0)];
+        let mut addrs = [sa(), sa()];
+        let deadline = Instant::now() + timeout;
+        loop {
+            match con.receive_batch(&mut bufs, &mut addrs) {
+                Err(e) => return e,
+                Ok(_) => {
+                    assert!(Instant::now() < deadline, "connection never died");
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn close_frame_is_fatal() {
+        let (mut con, srv) = connect(|mut ws| {
+            ws.close(None).unwrap();
+            ws.flush().unwrap();
+            thread::sleep(Duration::from_millis(300));
+        });
+        let err = expect_death(&mut con, Duration::from_secs(3));
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(con.fatal_error().is_some());
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn abrupt_disconnect_is_fatal() {
+        // Server drops the TCP connection without a close handshake.
+        let (mut con, srv) = connect(|ws| drop(ws));
+        let err = expect_death(&mut con, Duration::from_secs(3));
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(con.fatal_error().is_some());
+        // The latched error is stable across calls and poisons sends too.
+        assert!(con.send(&[1, 2, 3], PEER.parse().unwrap()).is_err());
+        assert!(con.fatal_error().is_some());
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn ping_then_silence_does_not_stall() {
+        // A control frame must not lead into a second blocking read: the
+        // server pings, waits for the auto-pong, then goes silent.
+        let (mut con, srv) = connect(|mut ws| {
+            ws.send(Message::Ping(vec![1, 2, 3].into())).unwrap();
+            ws.flush().unwrap();
+            ws.get_mut().set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            match ws.read() {
+                Ok(Message::Pong(_)) => {}
+                other => panic!("expected auto-pong, got {:?}", other),
+            }
+            thread::sleep(Duration::from_millis(300));
+        });
+        thread::sleep(Duration::from_millis(50)); // let the ping arrive
+        let start = Instant::now();
+        let mut bufs = [MsgBuffer::new(0), MsgBuffer::new(0)];
+        let mut addrs = [sa(), sa()];
+        assert_eq!(con.receive_batch(&mut bufs, &mut addrs).unwrap(), 0);
+        assert!(start.elapsed() < Duration::from_millis(500), "receive_batch stalled");
+        assert!(con.fatal_error().is_none());
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn coalesced_frames_are_all_delivered() {
+        // Two binary datagrams flushed together must both be delivered from
+        // a single receive_batch call even without new kernel data arriving.
+        let (mut con, srv) = connect(|mut ws| {
+            ws.write(Message::binary(datagram(b"first"))).unwrap();
+            ws.write(Message::binary(datagram(b"second"))).unwrap();
+            ws.flush().unwrap();
+            thread::sleep(Duration::from_millis(300));
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut got: Vec<Vec<u8>> = Vec::new();
+        while got.len() < 2 {
+            let mut bufs = [MsgBuffer::new(0), MsgBuffer::new(0)];
+            let mut addrs = [sa(), sa()];
+            let n = con.receive_batch(&mut bufs, &mut addrs).unwrap();
+            for buf in bufs.iter().take(n) {
+                got.push(buf.message().to_vec());
+            }
+            assert!(Instant::now() < deadline, "coalesced frames not delivered");
+            if n == 0 {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert_eq!(got, vec![b"first".to_vec(), b"second".to_vec()]);
+        assert!(con.fatal_error().is_none());
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn healthy_connection_sends_and_receives() {
+        let payload = b"hello".to_vec();
+        let (mut con, srv) = connect(move |mut ws| {
+            ws.get_mut().set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            match ws.read() {
+                Ok(Message::Binary(data)) => assert_eq!(&data[18..], b"hello"),
+                other => panic!("expected datagram, got {:?}", other),
+            }
+        });
+        let mut bufs = [MsgBuffer::new(0)];
+        let mut addrs = [sa()];
+        assert_eq!(con.receive_batch(&mut bufs, &mut addrs).unwrap(), 0);
+        assert_eq!(con.send(&payload, PEER.parse().unwrap()).unwrap(), payload.len());
+        srv.join().unwrap();
+        assert!(con.fatal_error().is_none());
     }
 }
