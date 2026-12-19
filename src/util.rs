@@ -4,8 +4,13 @@
 
 use std::process::Command;
 use std::{
-    fmt, io,
+    ffi::CString,
+    fmt,
+    fs::{File, OpenOptions},
+    io::{self, Seek, SeekFrom, Write},
     net::{Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket},
+    os::unix::io::AsRawFd,
+    path::Path,
     sync::atomic::{AtomicIsize, Ordering},
 };
 
@@ -198,6 +203,76 @@ macro_rules! try_fail {
             Err(err) => fail!($format, $( $arg ),+, err)
         }
     } );
+}
+
+/// Detaches the process via `libc::daemon`: forks, calls setsid, changes the
+/// working directory to `/` and redirects stdio to `/dev/null`. The parent
+/// process exits inside libc, so this only returns in the daemon child.
+pub fn unix_daemonize() -> io::Result<()> {
+    if unsafe { libc::daemon(0, 0) } != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Opens `path` without truncating it and takes an exclusive flock on it,
+/// failing if another process holds the lock. The returned `File` must be
+/// kept alive for the daemon's lifetime to keep the lock held; it has
+/// CLOEXEC set (default for Rust file opens) so hook scripts do not
+/// inherit the lock.
+pub fn create_pid_file(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new().write(true).create(true).open(path)?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = io::Error::last_os_error();
+        return Err(if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            io::Error::new(err.kind(), "pid file is locked by a running instance")
+        } else {
+            err
+        });
+    }
+    Ok(file)
+}
+
+/// Truncates a locked pid file and writes the current pid into it.
+pub fn write_pid_file(mut file: &File) -> io::Result<()> {
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(format!("{}\n", std::process::id()).as_bytes())
+}
+
+/// Changes the owner of an open pid file; `uid_t::MAX`/`gid_t::MAX` leaves
+/// the respective owner unchanged (same as passing -1 to `chown`).
+pub fn chown_pid_file(file: &File, uid: libc::uid_t, gid: libc::gid_t) -> io::Result<()> {
+    if unsafe { libc::fchown(file.as_raw_fd(), uid, gid) } != 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Resolves a user name or numeric id to a uid.
+pub fn resolve_uid(user: &str) -> io::Result<libc::uid_t> {
+    if let Ok(id) = user.parse::<libc::uid_t>() {
+        return Ok(id);
+    }
+    let name = CString::new(user).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid user name"))?;
+    let pw = unsafe { libc::getpwnam(name.as_ptr()) };
+    if pw.is_null() {
+        Err(io::Error::new(io::ErrorKind::NotFound, format!("unknown user {}", user)))
+    } else {
+        Ok(unsafe { (*pw).pw_uid })
+    }
+}
+
+/// Resolves a group name or numeric id to a gid.
+pub fn resolve_gid(group: &str) -> io::Result<libc::gid_t> {
+    if let Ok(id) = group.parse::<libc::gid_t>() {
+        return Ok(id);
+    }
+    let name = CString::new(group).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid group name"))?;
+    let gr = unsafe { libc::getgrnam(name.as_ptr()) };
+    if gr.is_null() {
+        Err(io::Error::new(io::ErrorKind::NotFound, format!("unknown group {}", group)))
+    } else {
+        Ok(unsafe { (*gr).gr_gid })
+    }
 }
 
 pub fn get_internal_ip() -> io::Result<Ipv4Addr> {

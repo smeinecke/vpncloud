@@ -10,6 +10,7 @@ This project follows [semantic versioning](http://semver.org).
 - [fixed] Drop packets from loopback source addresses (127.0.0.0/8, ::1, mapped forms) before any handshake processing (upstream issue dswd/vpncloud#313)
 - [changed] Payload parse errors now hint at mismatched device types (tun vs tap) across nodes (upstream issue dswd/vpncloud#308)
 - [changed] Replaced unmaintained `chrono` dependency with `jiff` for the log timestamp (upstream issue dswd/vpncloud#400)
+- [changed] Replaced unmaintained `daemonize` dependency with `libc::daemon`, `privdrop` and explicit pid file locking (upstream issue dswd/vpncloud#394)
 
 ### v2.4.1 (2026-12-19)
 

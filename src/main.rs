@@ -58,7 +58,10 @@ use crate::{
     net::Socket,
     oldconfig::OldConfigFile,
     payload::Protocol,
-    util::SystemTimeSource,
+    util::{
+        chown_pid_file, create_pid_file, resolve_gid, resolve_uid, unix_daemonize, write_pid_file,
+        SystemTimeSource,
+    },
 };
 
 #[cfg(feature = "websocket")]
@@ -215,20 +218,34 @@ fn run<P: Protocol, S: Socket>(config: Config, socket: S) {
         try_fail!(cloud.connect(&addr as &str), "Failed to send message to {}: {}", &addr);
         cloud.add_reconnect_peer(addr);
     }
+    // Holds the locked pid file open for the daemon's lifetime
+    let mut pid_file_guard = None;
     if config.daemonize {
         info!("Running process as daemon");
-        let mut daemonize = daemonize::Daemonize::new();
-        if let Some(user) = config.user {
-            daemonize = daemonize.user(&user as &str);
+        // Create and lock the pid file before detaching so that a conflict
+        // with a running instance still fails on this terminal
+        pid_file_guard = config.pid_file.as_ref().map(|path| {
+            try_fail!(create_pid_file(Path::new(path)), "Failed to create pid file {}: {}", path)
+        });
+        try_fail!(unix_daemonize(), "Failed to daemonize: {}");
+        // libc::daemon does not set a umask; keep the daemonize crate's default
+        unsafe { libc::umask(0o027) };
+        if let Some(file) = &pid_file_guard {
+            if config.user.is_some() || config.group.is_some() {
+                let uid = config.user.as_ref().map(|user| {
+                    try_fail!(resolve_uid(user), "Failed to resolve user {}: {}", user)
+                });
+                let gid = config.group.as_ref().map(|group| {
+                    try_fail!(resolve_gid(group), "Failed to resolve group {}: {}", group)
+                });
+                try_fail!(
+                    chown_pid_file(file, uid.unwrap_or(libc::uid_t::MAX), gid.unwrap_or(libc::gid_t::MAX)),
+                    "Failed to chown pid file: {}"
+                );
+            }
         }
-        if let Some(group) = config.group {
-            daemonize = daemonize.group(&group as &str);
-        }
-        if let Some(pid_file) = config.pid_file {
-            daemonize = daemonize.pid_file(pid_file).chown_pid_file(true);
-        }
-        try_fail!(daemonize.start(), "Failed to daemonize: {}");
-    } else if config.user.is_some() || config.group.is_some() {
+    }
+    if config.user.is_some() || config.group.is_some() {
         info!("Dropping privileges");
         let mut pd = privdrop::PrivDrop::default();
         if let Some(user) = config.user {
@@ -238,6 +255,9 @@ fn run<P: Protocol, S: Socket>(config: Config, socket: S) {
             pd = pd.group(group);
         }
         try_fail!(pd.apply(), "Failed to drop privileges: {}");
+    }
+    if let Some(file) = &pid_file_guard {
+        try_fail!(write_pid_file(file), "Failed to write pid file: {}");
     }
     cloud.run();
     if let Some(script) = config.ifdown {
