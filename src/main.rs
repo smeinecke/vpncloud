@@ -52,7 +52,7 @@ use std::{
 
 use crate::{
     cloud::GenericCloud,
-    config::{Args, Command, Config, DEFAULT_PORT},
+    config::{Args, Command, Config},
     crypto::Crypto,
     device::{Device, TunTapDevice, Type},
     net::{set_udp_buffer_size, Socket},
@@ -125,30 +125,6 @@ fn run_script(script: &str, ifname: &str) {
             }
         }
         Err(e) => error!("Failed to execute script {:?}: {}", script, e),
-    }
-}
-
-/// Appends the default port to a peer address unless it already has one.
-///
-/// A port is present when a colon follows the closing bracket of an IPv6
-/// address (`[::1]:5000`) or when an unbracketed address contains exactly one
-/// colon (`1.2.3.4:5000`). Unbracketed IPv6 addresses contain multiple colons
-/// and never carry a port in this notation.
-fn normalize_peer_addr(addr: &str, default_port: u16) -> String {
-    // Peers reached through a native websocket listener are given as
-    // ws://addr:port - the transport is implicit in the socket type.
-    let addr = addr
-        .strip_prefix("ws://")
-        .or_else(|| addr.strip_prefix("wss://"))
-        .unwrap_or(addr);
-    let has_port = match addr.rfind(']') {
-        Some(pos) => addr[pos..].contains(':'),
-        None => addr.matches(':').count() == 1,
-    };
-    if has_port {
-        addr.to_string()
-    } else {
-        format!("{}:{}", addr, default_port)
     }
 }
 
@@ -225,8 +201,15 @@ fn run<P: Protocol, S: Socket>(config: Config, socket: S) {
     let mut cloud =
         GenericCloud::<TunTapDevice, P, S, SystemTimeSource>::new(&config, socket, device, port_forwarding, stats_file);
     for addr in config.peers {
-        let addr = normalize_peer_addr(&addr, DEFAULT_PORT);
-        try_fail!(cloud.connect(&addr as &str), "Failed to send message to {}: {}", &addr);
+        let names = cloud::split_peer_group(&addr);
+        // Single peers are dialed immediately; priority groups are driven by
+        // the reconnect loop from the first housekeep tick on so that an
+        // in-flight startup handshake cannot delay rotation to fallbacks
+        if names.len() == 1 {
+            if let Some(first) = names.first() {
+                try_fail!(cloud.connect(first as &str), "Failed to send message to {}: {}", &first);
+            }
+        }
         cloud.add_reconnect_peer(addr);
     }
     // Holds the locked pid file open for the daemon's lifetime
@@ -408,6 +391,8 @@ fn main() {
 
 #[test]
 fn test_normalize_peer_addr() {
+    use crate::util::normalize_peer_addr;
+
     // IPv4 and hostnames
     assert_eq!("1.2.3.4:3210", normalize_peer_addr("1.2.3.4", 3210));
     assert_eq!("1.2.3.4:500", normalize_peer_addr("1.2.3.4:500", 3210));

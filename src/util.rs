@@ -373,6 +373,26 @@ pub fn get_internal_ip() -> io::Result<Ipv4Addr> {
     }
 }
 
+/// Normalizes a peer address for dialing: strips an optional `ws://`/`wss://`
+/// scheme (the transport is implicit in the socket type) and appends the
+/// default port when missing. The heuristic assumes a single `:` means
+/// `host:port` while multiple colons mean unbracketed IPv6 with no port -
+/// bracketed IPv6 is only port-less when nothing follows the closing
+/// colon (`1.2.3.4:5000`). Unbracketed IPv6 addresses contain multiple colons
+/// and never carry a port in this notation.
+pub fn normalize_peer_addr(addr: &str, default_port: u16) -> String {
+    let addr = addr.strip_prefix("ws://").or_else(|| addr.strip_prefix("wss://")).unwrap_or(addr);
+    let has_port = match addr.rfind(']') {
+        Some(pos) => addr[pos..].contains(':'),
+        None => addr.matches(':').count() == 1,
+    };
+    if has_port {
+        addr.to_string()
+    } else {
+        format!("{}:{}", addr, default_port)
+    }
+}
+
 #[allow(unknown_lints, clippy::needless_pass_by_value)]
 pub fn resolve<Addr: ToSocketAddrs + fmt::Debug>(addr: Addr) -> Result<SmallVec<[SocketAddr; 4]>, Error> {
     let mut addrs =

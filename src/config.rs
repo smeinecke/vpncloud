@@ -127,8 +127,8 @@ impl Config {
         if let Some(val) = file.listen {
             self.listen = val;
         }
-        if let Some(mut val) = file.peers {
-            self.peers.append(&mut val);
+        if let Some(val) = file.peers {
+            self.peers.extend(val.into_iter().map(PeerAddr::into_config_string));
         }
         if let Some(val) = file.peer_timeout {
             self.peer_timeout = val;
@@ -348,7 +348,7 @@ impl Config {
             listen: Some(self.listen),
             mode: Some(self.mode),
             peer_timeout: Some(self.peer_timeout),
-            peers: Some(self.peers),
+            peers: Some(self.peers.into_iter().map(PeerAddr::from_config_string).collect()),
             pid_file: self.pid_file,
             port_forwarding: Some(self.port_forwarding),
             stats_file: self.stats_file,
@@ -458,7 +458,8 @@ pub struct Args {
     #[arg(short, long)]
     pub listen: Option<String>,
 
-    /// Address of a peer to connect to
+    /// Address of a peer to connect to; comma-separated addresses form a
+    /// priority group of alternatives for one peer
     #[arg(short = 'c', long = "peer", alias = "connect")]
     pub peers: Vec<String>,
 
@@ -640,6 +641,41 @@ pub struct ConfigFileStatsd {
     pub prefix: Option<String>,
 }
 
+/// A peer entry in the config file: either a single address or a priority
+/// group written as a nested list of alternative addresses for the same peer.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(untagged)]
+pub enum PeerAddr {
+    Single(String),
+    Group(Vec<String>),
+}
+
+impl PeerAddr {
+    /// Merges the entry into a single string; group elements are joined with
+    /// commas so `split_peer_group` can parse them back apart.
+    pub fn into_config_string(self) -> String {
+        match self {
+            Self::Single(s) => s,
+            Self::Group(group) => group.join(","),
+        }
+    }
+
+    /// Turns a merged config string back into the enum form for
+    /// serialization; comma-separated values become a group.
+    pub fn from_config_string(s: String) -> Self {
+        if !s.contains(',') {
+            return Self::Single(s);
+        }
+        let parts: Vec<String> =
+            s.split(',').map(str::trim).filter(|p| !p.is_empty()).map(str::to_string).collect();
+        if parts.len() == 1 {
+            Self::Single(parts.into_iter().next().unwrap())
+        } else {
+            Self::Group(parts)
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, PartialEq, Default)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields, default)]
 pub struct ConfigFile {
@@ -652,7 +688,7 @@ pub struct ConfigFile {
 
     pub crypto: CryptoConfig,
     pub listen: Option<String>,
-    pub peers: Option<Vec<String>>,
+    pub peers: Option<Vec<PeerAddr>>,
     pub peer_timeout: Option<Duration>,
     pub keepalive: Option<Duration>,
     pub socket_buffer_size: Option<usize>,
@@ -724,7 +760,7 @@ statsd:
             ifdown: Some("true".to_string()),
             crypto: CryptoConfig::default(),
             listen: None,
-            peers: Some(vec!["remote.machine.foo:3210".to_string(), "remote.machine.bar:3210".to_string()]),
+            peers: Some(vec![PeerAddr::Single("remote.machine.foo:3210".to_string()), PeerAddr::Single("remote.machine.bar:3210".to_string())]),
             peer_timeout: Some(600),
             keepalive: Some(840),
             socket_buffer_size: None,
@@ -759,6 +795,34 @@ fn parse_example_config() {
 }
 
 #[test]
+fn peer_group_yaml() {
+    // A peer entry can be a single address or a nested list forming a
+    // priority group of alternative addresses for the same peer
+    let file = serde_yaml_ng::from_str::<ConfigFile>(
+        "
+peers:
+  - single.machine:3210
+  - - group1.machine:3210
+    - group2.machine:3210
+",
+    )
+    .unwrap();
+    assert_eq!(
+        file.peers,
+        Some(vec![
+            PeerAddr::Single("single.machine:3210".to_string()),
+            PeerAddr::Group(vec!["group1.machine:3210".to_string(), "group2.machine:3210".to_string()])
+        ])
+    );
+    let mut config = Config::default();
+    config.merge_file(file);
+    assert_eq!(
+        config.peers,
+        vec!["single.machine:3210".to_string(), "group1.machine:3210,group2.machine:3210".to_string()]
+    );
+}
+
+#[test]
 fn keepalive_small_peer_timeout() {
     let mut config = Config { peer_timeout: 100, ..Config::default() };
     assert_eq!(1, config.get_keepalive());
@@ -785,10 +849,10 @@ fn config_merge() {
         ifdown: Some("true".to_string()),
         crypto: CryptoConfig::default(),
         listen: None,
-        peers: Some(vec!["remote.machine.foo:3210".to_string(), "remote.machine.bar:3210".to_string()]),
+        peers: Some(vec![PeerAddr::Single("remote.machine.foo:3210".to_string()), PeerAddr::Single("remote.machine.bar:3210".to_string())]),
         peer_timeout: Some(600),
         keepalive: Some(840),
-            socket_buffer_size: None,
+        socket_buffer_size: None,
         beacon: Some(ConfigFileBeacon {
             store: Some("/run/vpncloud.beacon.out".to_string()),
             load: Some("/run/vpncloud.beacon.in".to_string()),

@@ -12,6 +12,10 @@ peers:                      # Address of a peer to connect to.
                             # Put [] for an empty list
   - node2.example.com:3210
   - node3.example.com:3210
+                            # A nested list forms a priority group of
+                            # alternative addresses for a single peer:
+  # - - node4-lan.example.com:3210
+  #   - node4.example.com:3210
 
 crypto:                     # Crypto settings
   password: ~  # <-- CHANGE # A password to encrypt the VPN data.

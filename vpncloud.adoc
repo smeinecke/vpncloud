@@ -57,6 +57,11 @@ vpncloud - Peer-to-peer VPN
   Address of a peer to connect to. The address should be in the form
   *addr:port*. If the node is not started, the connection will be retried
   periodically. This parameter can be repeated to connect to multiple peers.
+  Multiple comma-separated addresses form a priority group of alternative
+  addresses for a single peer (e.g. *-c lan:3210,wan:3210*): the first
+  address is preferred and the node falls back to the next address only
+  while no group address is connected. In the config file, a group can also
+  be written as a nested list under a single peers entry.
 
 *--claim <subnet>*::
   The local subnets to claim. This parameter should be in the form

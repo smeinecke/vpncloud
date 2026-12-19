@@ -3,7 +3,7 @@
 // This software is licensed under GPL-3 or newer (see LICENSE.md)
 
 use super::{device::Type, types::Mode, util::Duration};
-use crate::config::{ConfigFile, ConfigFileBeacon, ConfigFileDevice, ConfigFileStatsd, CryptoConfig};
+use crate::config::{ConfigFile, ConfigFileBeacon, ConfigFileDevice, ConfigFileStatsd, CryptoConfig, PeerAddr};
 use std::collections::HashMap;
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
@@ -116,7 +116,7 @@ impl OldConfigFile {
             listen: self.listen.or(self.port.map(|p| format!("{}", p))),
             mode: self.mode,
             peer_timeout: self.peer_timeout,
-            peers: self.peers,
+            peers: self.peers.map(|peers| peers.into_iter().map(PeerAddr::Single).collect()),
             pid_file: self.pid_file,
             port_forwarding: self.port_forwarding,
             socket_buffer_size: None,

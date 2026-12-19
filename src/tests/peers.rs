@@ -119,6 +119,67 @@ fn reconnect_after_timeout() {
 }
 
 #[test]
+fn reconnect_peer_group_fallback() {
+    // A peer group dials its addresses in priority order and falls back to
+    // the next address while no group address is connected
+    let config = Config::default();
+    let mut sim = TapSimulator::new();
+    let node1 = sim.add_node(false, &config);
+    let node2 = sim.add_node(false, &config);
+
+    // First address has no node behind it, so the handshake runs into the
+    // init timeout (~120 ticks) before the group rotates to the fallback
+    sim.get_node(node1).add_reconnect_peer(format!("[::]:99,{}", node2));
+    sim.simulate_time(200);
+
+    assert!(sim.is_connected(node1, node2));
+    assert!(sim.is_connected(node2, node1));
+}
+
+#[test]
+fn reconnect_peer_group_prefers_first() {
+    // While the first group address is connected the entry stays reset:
+    // try_index never advances to the fallback
+    let config = Config::default();
+    let mut sim = TapSimulator::new();
+    let node1 = sim.add_node(false, &config);
+    let node2 = sim.add_node(false, &config);
+    let node3 = sim.add_node(false, &config);
+
+    sim.get_node(node1).add_reconnect_peer(format!("{},{}", node2, node3));
+    sim.simulate_time(60);
+
+    assert!(sim.is_connected(node1, node2));
+    assert_eq!(usize::MAX, sim.get_node(node1).reconnect_peers[0].try_index);
+}
+
+#[test]
+fn reconnect_peer_group_returns_to_primary() {
+    // After falling back and then losing the fallback, rotation wraps back
+    // to the preferred first address
+    let config = Config::default();
+    let mut sim = TapSimulator::new();
+    let node1 = sim.add_node(false, &config);
+    let node2 = sim.add_node(false, &config);
+
+    // [::]:3 does not exist yet, so the group falls back to node2 after the
+    // init timeout (~120 ticks)
+    sim.get_node(node1).add_reconnect_peer(format!("[::]:3,{}", node2));
+    sim.simulate_time(200);
+    assert!(sim.is_connected(node1, node2));
+
+    // The fallback dies; the primary comes online claiming [::]:3
+    sim.remove_node(node2);
+    let node3 = sim.add_node(false, &config);
+    // node2 peer timeout (300 s) + dead-init timeout (120 s) + slack
+    sim.simulate_time(700);
+
+    assert!(!sim.is_connected(node1, node2));
+    assert!(sim.is_connected(node1, node3));
+    assert!(sim.is_connected(node3, node1));
+}
+
+#[test]
 fn short_peer_timeout_housekeep() {
     // peer_timeout < 120 exercises the broadcast interval computation
     // (min_peer_timeout / 2 - 60) that panicked upstream (#384)

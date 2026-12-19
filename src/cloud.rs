@@ -37,7 +37,10 @@ use crate::{
     table::ClaimTable,
     traffic::TrafficStats,
     types::{Address, Mode, NodeId, Range, RangeList},
-    util::{addr_nice, bytes_to_hex, resolve, CtrlC, Duration, MsgBuffer, StatsdMsg, Time, TimeSource},
+    util::{
+        addr_nice, bytes_to_hex, normalize_peer_addr, resolve, CtrlC, Duration, MsgBuffer, StatsdMsg, Time,
+        TimeSource,
+    },
 };
 
 pub type Hash = ahash::RandomState;
@@ -66,12 +69,47 @@ struct PeerData {
 
 #[derive(Clone)]
 pub struct ReconnectEntry {
-    address: Option<(String, Time)>,
-    resolved: AddrList,
-    tries: u16,
-    timeout: u16,
-    next: Time,
-    final_timeout: Option<Time>,
+    /// Unresolved peer names (one entry per group element) with the time the
+    /// next re-resolution is due.
+    pub(crate) address: Option<(Vec<String>, Time)>,
+    /// Resolved peer addresses. With `prefer_order` this is a priority list:
+    /// the first address is tried first and fallbacks only engage while the
+    /// peer is not connected through any group address.
+    pub(crate) resolved: AddrList,
+    pub(crate) tries: u16,
+    pub(crate) timeout: u16,
+    pub(crate) next: Time,
+    pub(crate) final_timeout: Option<Time>,
+    /// When true, `resolved` is a priority group of alternative addresses for
+    /// the same peer rather than independent endpoints.
+    pub(crate) prefer_order: bool,
+    /// Index into `resolved` of the address to try next. Starts at usize::MAX
+    /// so the first rotation lands on index 0.
+    pub(crate) try_index: usize,
+}
+
+/// Splits a `-c`/`--peer` argument into its comma-separated group elements,
+/// normalizing each (scheme stripped, default port appended).
+pub fn split_peer_group(add: &str) -> Vec<String> {
+    add.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| normalize_peer_addr(s, DEFAULT_PORT))
+        .collect()
+}
+
+/// Resolves every name of a peer group into one combined address list. Names
+/// that fail to resolve are skipped with a warning. Addresses are stored
+/// mapped so they compare equal to peer table keys.
+fn resolve_peer_group(names: &[String]) -> AddrList {
+    let mut resolved = AddrList::new();
+    for name in names {
+        match resolve(name as &str) {
+            Ok(addrs) => resolved.extend(addrs.into_iter().map(mapped_addr)),
+            Err(err) => warn!("Failed to resolve {}: {:?}", name, err),
+        }
+    }
+    resolved
 }
 
 /// Buffers outgoing datagrams so they can be sent in one batched syscall.
@@ -148,7 +186,7 @@ pub struct GenericCloud<D: Device, P: Protocol, S: Socket, TS: TimeSource> {
     learning: bool,
     broadcast: bool,
     peers: HashMap<SocketAddr, PeerData, Hash>,
-    reconnect_peers: SmallVec<[ReconnectEntry; 3]>,
+    pub(crate) reconnect_peers: SmallVec<[ReconnectEntry; 3]>,
     own_addresses: AddrList,
     learned_addresses: HashMap<SocketAddr, Time, Hash>,
     pending_inits: HashMap<SocketAddr, PeerCrypto<NodeInfo>, Hash>,
@@ -391,20 +429,17 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
     /// connect to the peer if it is not already connected.
     pub fn add_reconnect_peer(&mut self, add: String) {
         let now = TS::now();
-        let resolved = match resolve(&add as &str) {
-            Ok(addrs) => addrs,
-            Err(err) => {
-                warn!("Failed to resolve {}: {:?}", add, err);
-                smallvec![]
-            }
-        };
+        let names = split_peer_group(&add);
+        let resolved = resolve_peer_group(&names);
         self.reconnect_peers.push(ReconnectEntry {
-            address: Some((add, now)),
+            prefer_order: names.len() > 1,
+            address: Some((names, now)),
             tries: 0,
             timeout: 1,
             resolved,
             next: now,
             final_timeout: None,
+            try_index: usize::MAX,
         })
     }
 
@@ -509,39 +544,48 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
 
     fn reconnect_to_peers(&mut self) -> Result<(), Error> {
         let now = TS::now();
-        // Connect to those reconnect_peers that are due
-        for entry in self.reconnect_peers.clone() {
-            if entry.next > now {
+        // Bookkeeping first, then the due attempts: attempts need &mut self for
+        // connect, so they are collected here and run below.
+        let mut attempts: SmallVec<[AddrList; 3]> = smallvec![];
+        for entry in &mut self.reconnect_peers {
+            // Wait out an in-flight handshake to any group address before
+            // rotating to a fallback address
+            if entry.resolved.iter().any(|addr| self.pending_inits.contains_key(addr)) {
+                entry.next = now + 1;
                 continue;
             }
-            self.connect(&entry.resolved as &[SocketAddr])?;
-        }
-        for entry in &mut self.reconnect_peers {
-            // Schedule for next second if node is connected
-            for addr in &entry.resolved {
-                if self.peers.contains_key(addr) {
-                    entry.tries = 0;
-                    entry.timeout = 1;
-                    entry.next = now + 1;
-                    continue;
-                }
+            // Schedule for next second if the peer is connected through any
+            // group address
+            if entry.resolved.iter().any(|addr| self.peers.contains_key(addr)) {
+                entry.tries = 0;
+                entry.timeout = 1;
+                entry.try_index = usize::MAX;
+                entry.next = now + 1;
+                continue;
             }
             // Resolve entries anew
-            if let Some((ref address, ref mut next_resolve)) = entry.address {
+            if let Some((ref names, ref mut next_resolve)) = entry.address {
                 if *next_resolve <= now {
-                    match resolve(address as &str) {
-                        Ok(addrs) => entry.resolved = addrs,
-                        Err(_) => match resolve(&format!("{}:{}", address, DEFAULT_PORT)) {
-                            Ok(addrs) => entry.resolved = addrs,
-                            Err(err) => warn!("Failed to resolve {}: {}", address, err),
-                        },
-                    }
+                    entry.resolved = resolve_peer_group(names);
                     *next_resolve = now + RESOLVE_INTERVAL;
                 }
             }
             // Ignore if next attempt is already in the future
             if entry.next > now {
                 continue;
+            }
+            // Due for a connect attempt: priority groups rotate to the next
+            // address (wrapping from usize::MAX lands on index 0 for the
+            // first attempt), plain entries try all resolved addresses
+            if entry.prefer_order {
+                if !entry.resolved.is_empty() {
+                    entry.try_index = entry.try_index.wrapping_add(1) % entry.resolved.len();
+                    let mut addrs = AddrList::new();
+                    addrs.push(entry.resolved[entry.try_index]);
+                    attempts.push(addrs);
+                }
+            } else {
+                attempts.push(entry.resolved.clone());
             }
             // Exponential back-off: every 10 tries, the interval doubles
             entry.tries += 1;
@@ -557,6 +601,9 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             entry.next = now + Time::from(entry.timeout);
         }
         self.reconnect_peers.retain(|e| e.final_timeout.unwrap_or(now) >= now);
+        for addrs in attempts {
+            self.connect(&addrs as &[SocketAddr])?;
+        }
         Ok(())
     }
 
