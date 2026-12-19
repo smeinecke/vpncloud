@@ -22,8 +22,17 @@ pub fn mapped_addr(addr: SocketAddr) -> SocketAddr {
 }
 
 pub fn get_ip() -> io::Result<IpAddr> {
-    let s = UdpSocket::bind("0.0.0.0:0")?;
-    s.connect("8.8.8.8:0")?;
+    // Prefer IPv4, but fall back for IPv6-only hosts (#309/#33).
+    // The UDP connect trick needs no answer from the target, only a route.
+    if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
+        if s.connect("8.8.8.8:53").is_ok() {
+            if let Ok(addr) = s.local_addr() {
+                return Ok(addr.ip());
+            }
+        }
+    }
+    let s = UdpSocket::bind("[::]:0")?;
+    s.connect("[2001:4860:4860::8888]:53")?;
     Ok(s.local_addr()?.ip())
 }
 
@@ -431,6 +440,19 @@ mod tests {
         receiver4.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
         let (len, _) = receiver4.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..len], b"v4test");
+    }
+
+    /// Prints the detected address so namespace runs can check the IPv4
+    /// preference, IPv6-only fallback and no-route error cases.
+    #[test]
+    fn get_ip_probe() {
+        match get_ip() {
+            Ok(ip) => {
+                println!("get_ip -> {}", ip);
+                assert!(!ip.is_unspecified());
+            }
+            Err(e) => println!("get_ip failed: {}", e),
+        }
     }
 }
 
