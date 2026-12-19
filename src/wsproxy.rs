@@ -522,11 +522,11 @@ fn run_ws_conn<S: Read + Write>(
                             debug!("Dropping datagram from {} - inbound queue full", peer);
                         }
                     }
-                    Ok(Message::Ping(pong)) => {
-                        if ws.send(Message::Pong(pong)).is_err() {
-                            break 'outer;
-                        }
-                    }
+                    Ok(Message::Ping(pong)) => match ws.send(Message::Pong(pong)) {
+                        Ok(()) | Err(tungstenite::Error::WriteBufferFull(_)) => {}
+                        Err(tungstenite::Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => flush_pending = true,
+                        Err(_) => break 'outer,
+                    },
                     Ok(Message::Close(_)) => break 'outer,
                     Ok(_) => {}
                     Err(tungstenite::Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => break,

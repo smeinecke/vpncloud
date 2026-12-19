@@ -487,13 +487,14 @@ impl Device for TunTapDevice {
             // the frame lands directly in the caller's buffer.
             buffers[n].clear();
             let mut hdr_buf = [0u8; tun_rs::VIRTIO_NET_HDR_LEN];
-            let read = {
+            let (read, capacity) = {
                 let frame_buf = buffers[n].buffer();
+                let capacity = tun_rs::VIRTIO_NET_HDR_LEN + frame_buf.len();
                 let iov = [
                     libc::iovec { iov_base: hdr_buf.as_mut_ptr().cast(), iov_len: hdr_buf.len() },
                     libc::iovec { iov_base: frame_buf.as_mut_ptr().cast(), iov_len: frame_buf.len() },
                 ];
-                unsafe { libc::readv(self.fd.as_raw_fd(), iov.as_ptr(), iov.len() as libc::c_int) }
+                (unsafe { libc::readv(self.fd.as_raw_fd(), iov.as_ptr(), iov.len() as libc::c_int) }, capacity)
             };
             if read < 0 {
                 let e = IoError::last_os_error();
@@ -509,6 +510,16 @@ impl Device for TunTapDevice {
             let read = read as usize;
             if read <= tun_rs::VIRTIO_NET_HDR_LEN {
                 warn!("Ignoring short virtio-net frame of {} bytes", read);
+                continue;
+            }
+            if read == capacity {
+                // Tun reads truncate silently when the buffer is too small, so
+                // a completely full buffer is indistinguishable from a chopped
+                // superframe. Splitting a truncated frame would produce
+                // checksummed but payload-incomplete segments - silent
+                // corruption. Drop instead; a frame of exactly this size is
+                // practically impossible anyway.
+                warn!("Dropping possibly truncated virtio-net frame filling the read buffer");
                 continue;
             }
             let frame_len = read - tun_rs::VIRTIO_NET_HDR_LEN;

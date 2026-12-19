@@ -1117,10 +1117,21 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
     #[cfg(target_os = "linux")]
     fn handle_device_event(&mut self, buffers: &mut [MsgBuffer]) {
         // HOT PATH
-        let count = try_fail!(self.device.read_batch(buffers), "Failed to read from device: {}");
-        for buffer in buffers.iter_mut().take(count) {
-            if let Err(e) = self.handle_interface_data(buffer) {
-                error!("{}", e);
+        // Drain fully instead of reading one batch per wakeup: a full batch
+        // means more data is queued - either on the device or as leftover GSO
+        // segments - and epoll being level-triggered cannot wake us again for
+        // segments that only exist in userspace. The cap bounds how long the
+        // socket side can be starved; hitting it implies a saturated device
+        // queue, so epoll will wake us again right away.
+        for _ in 0..64 {
+            let count = try_fail!(self.device.read_batch(buffers), "Failed to read from device: {}");
+            for buffer in buffers.iter_mut().take(count) {
+                if let Err(e) = self.handle_interface_data(buffer) {
+                    error!("{}", e);
+                }
+            }
+            if count < buffers.len() {
+                break;
             }
         }
     }
