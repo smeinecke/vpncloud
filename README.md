@@ -1,9 +1,9 @@
 # VpnCloud APT repository
 
-Debian packages for [VpnCloud](https://github.com/smeinecke/vpncloud), a high performance peer-to-peer mesh VPN over UDP.
+Debian/Ubuntu packages for [VpnCloud](https://github.com/smeinecke/vpncloud), a high performance peer-to-peer mesh VPN over UDP.
 
 Architectures: `amd64`, `i386`, `armel`, `armhf`, `arm64`
-Distributions: `buster`, `bullseye`, `bookworm`, `trixie`
+Distributions: Debian `buster`, `bullseye`, `bookworm`, `trixie` - Ubuntu `jammy`, `noble`
 
 ## Add Repo:
 
