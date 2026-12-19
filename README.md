@@ -26,6 +26,10 @@ peers:
 
 For more information, please see the [Website](https://vpncloud.ddswd.de) or the [Discussions group](https://github.com/dswd/vpncloud/discussions).
 
+### Credits
+VpnCloud was originally created by [Dennis Schwerdel](https://github.com/dswd) at [dswd/vpncloud](https://github.com/dswd/vpncloud).
+This fork continues maintenance and development on top of his work.
+
 
 ### Project Status
 This project is still [under development](CHANGELOG.md) but has reached a

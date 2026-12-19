@@ -4,6 +4,9 @@ This project follows [semantic versioning](http://semver.org).
 
 ### UNRELEASED
 
+- [fixed] Rate-limit "Closing pending connection" log messages to once per minute per peer - a peer spamming failed crypto inits previously flooded the log (upstream issue dswd/vpncloud#313)
+- [changed] Replaced unmaintained `chrono` dependency with `jiff` for the log timestamp (upstream issue dswd/vpncloud#400)
+
 ### v2.4.1 (2026-12-19)
 
 - [fixed] Keep ws-proxy connections alive when forwarding to an undeliverable destination address - firewalled or unroutable gossip-learned peer addresses previously killed the whole websocket connection
