@@ -3,7 +3,9 @@
 Debian/Ubuntu packages for [VpnCloud](https://github.com/smeinecke/vpncloud), a high performance peer-to-peer mesh VPN over UDP.
 
 Architectures: `amd64`, `i386`, `armel`, `armhf`, `arm64`
-Distributions: Debian `buster`, `bullseye`, `bookworm`, `trixie` - Ubuntu `jammy`, `noble`
+Distributions: Debian `stretch`, `buster`, `bullseye`, `bookworm`, `trixie` - Ubuntu `jammy`, `noble`
+
+Note: the `stretch` packages ship the statically linked musl build (stretch's glibc 2.24 is too old for the regular binaries) and are available for `amd64`, `armel`, `armhf` and `arm64` only.
 
 ## Add Repo:
 
