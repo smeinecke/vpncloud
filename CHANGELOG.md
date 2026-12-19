@@ -4,6 +4,11 @@ This project follows [semantic versioning](http://semver.org).
 
 ### UNRELEASED
 
+### v2.4.1 (2026-12-19)
+
+- [fixed] Keep ws-proxy connections alive when forwarding to an undeliverable destination address - firewalled or unroutable gossip-learned peer addresses previously killed the whole websocket connection
+- [added] APT repository packages for Ubuntu jammy and noble, plus statically linked packages for Debian stretch (musl build, glibc 2.24 compatible)
+
 ### v2.4.0 (2026-12-18)
 
 - [added] End-to-end test suite running real daemons in separate network namespaces (contrib/e2e), covering TUN/TAP, all ciphers, peer exchange, beacon discovery, link impairment and a throughput floor
