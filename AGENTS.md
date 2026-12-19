@@ -112,9 +112,21 @@ The `verify` job fails fast if tag, `Cargo.toml` version and the top
 changelog entry disagree. Build jobs produce 5 debs, 5 rpms and 4 static
 musl binaries via the docker actions in `.github/actions/`; `smoke-test`
 runs every artifact under qemu-user; `release` creates the GitHub release;
-`apt-publish` pushes the debs to the `gh-pages` APT repo (buster,
-bullseye, bookworm, trixie) via `smeinecke/apt-repo-action` using
-`version_by_filename` (`~codename` in the version segment).
+`apt-publish` pushes the debs to the `gh-pages` APT repo (Debian buster,
+bullseye, bookworm, trixie; Ubuntu jammy, noble) via
+`smeinecke/apt-repo-action` using `version_by_filename` (`~codename` in
+the version segment).
+
+reprepro names pool files from the deb control metadata, not the file
+name, so all suites share one pool file per version+arch. Deb builds are
+not bit-identical, so re-running a tag's pipeline skips every deb
+("Already existing files") - the published first build stays, which is
+correct. Adding a new suite for an already-published version only works
+with the artifact bytes of the original publish run (GH artifact
+`deb`); download them, rename to `~codename`, and run
+`reprepro -b repo --keepunusednewfiles includedeb <codename> <file>`
+inside a `gh-pages` checkout after adding the Codename stanza to
+`repo/conf/distributions`.
 
 One-time repo prerequisites: `APT_PUBLIC_KEY`/`APT_SIGNING_KEY` secrets
 and GitHub Pages enabled on the `gh-pages` branch (created by the first
