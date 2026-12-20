@@ -6,7 +6,7 @@ Build, test and verification commands for this repository.
 
 ```sh
 cargo build --release
-cargo test --release            # 105 tests, 1 ignored
+cargo test --release            # 330+ tests, 1 ignored
 cargo test --all-features
 ```
 

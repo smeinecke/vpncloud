@@ -147,6 +147,116 @@ fn bench_full_tun() -> f64 {
     })
 }
 
+// --- GSO fixtures: valid mergeable UDP datagrams and a TCP superframe ---
+
+fn gso_sum16(data: &[u8]) -> u32 {
+    let mut sum = 0u32;
+    for c in data.chunks_exact(2) {
+        sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+    }
+    sum
+}
+
+fn gso_fold(mut sum: u32) -> u16 {
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum as u16
+}
+
+fn gso_udp_packet(payload: &[u8]) -> Vec<u8> {
+    let len = 28 + payload.len();
+    let mut p = vec![0u8; len];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+    p[6] = 0x40; // DF
+    p[8] = 64;
+    p[9] = 17;
+    p[12..16].copy_from_slice(&[10, 0, 0, 1]);
+    p[16..20].copy_from_slice(&[10, 0, 0, 2]);
+    let mut hdr = p[..20].to_vec();
+    hdr[10] = 0;
+    hdr[11] = 0;
+    let csum = !gso_fold(gso_sum16(&hdr));
+    p[10..12].copy_from_slice(&csum.to_be_bytes());
+    p[20..22].copy_from_slice(&1234u16.to_be_bytes());
+    p[22..24].copy_from_slice(&4321u16.to_be_bytes());
+    p[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+    p[28..].copy_from_slice(payload);
+    let sum = gso_sum16(&p[12..20]) + 17 + (8 + payload.len()) as u32 + gso_sum16(&p[20..]);
+    let csum = !gso_fold(sum);
+    p[26..28].copy_from_slice(&(if csum == 0 { 0xffff } else { csum }).to_be_bytes());
+    p
+}
+
+fn gso_tcp_frame(segments: usize) -> (gso::GsoMeta, Vec<u8>) {
+    let gso_size = 500usize;
+    let frame_len = 40 + segments * gso_size;
+    let mut f = vec![0u8; frame_len];
+    f[0] = 0x45;
+    f[2..4].copy_from_slice(&(frame_len as u16).to_be_bytes());
+    f[6] = 0x40;
+    f[8] = 64;
+    f[9] = 6;
+    f[12..16].copy_from_slice(&[10, 0, 0, 1]);
+    f[16..20].copy_from_slice(&[10, 0, 0, 2]);
+    f[20 + 12] = 0x50;
+    f[20 + 13] = 0x18;
+    let seed = gso_fold(gso_sum16(&f[12..20]) + 6 + (frame_len - 20) as u32);
+    f[20 + 16..20 + 18].copy_from_slice(&seed.to_be_bytes());
+    (gso::GsoMeta {
+        flags: gso::VIRTIO_F_NEEDS_CSUM,
+        gso_type: gso::GSO_TCPV4,
+        hdr_len: 40,
+        gso_size: gso_size as u16,
+        csum_start: 20,
+        csum_offset: 16,
+    }, f)
+}
+
+/// Mixed drain through the aggregation hot path: mergeable UDP datagrams
+/// plus one TCP superframe per device wakeup, forwarded to a capable peer.
+fn bench_full_tun_gso() -> f64 {
+    log::set_max_level(log::LevelFilter::Error);
+    let config1 = Config {
+        device_type: Type::Tun,
+        auto_claim: false,
+        claims: vec!["10.0.0.1/32".to_string()],
+        ..Config::default()
+    };
+    let config2 = Config {
+        device_type: Type::Tun,
+        auto_claim: false,
+        claims: vec!["10.0.0.2/32".to_string()],
+        ..Config::default()
+    };
+    let mut sim = TunSimulator::new();
+    let node1 = sim.add_node(false, &config1);
+    let node2 = sim.add_node(false, &config2);
+    sim.get_node(node1).device().set_offload(true);
+    {
+        let d = sim.get_node(node2).device();
+        d.set_offload(true);
+        d.set_inject(true);
+    }
+    sim.connect(node1, node2);
+    sim.simulate_all_messages();
+    let udp = gso_udp_packet(&[7u8; 400]);
+    let (meta, frame) = gso_tcp_frame(2);
+    measure(|| {
+        {
+            let d = sim.get_node(node1).device();
+            for _ in 0..8 {
+                d.put_inbound(black_box(udp.clone()));
+            }
+            d.put_inbound_gso(black_box(meta), black_box(frame.clone()));
+        }
+        sim.fire_device_event(node1);
+        sim.simulate_all_messages();
+        while sim.pop_outbound_frame(node2).is_some() {}
+    })
+}
+
 fn bench_full_tap() -> f64 {
     log::set_max_level(log::LevelFilter::Error);
     let config = Config { device_type: Type::Tap, ..Config::default() };
@@ -174,6 +284,7 @@ fn main() {
     results.insert("table_lookup_warm".to_string(), bench_lookup_warm());
     results.insert("table_lookup_cold".to_string(), bench_lookup_cold());
     results.insert("full_tun_router".to_string(), bench_full_tun());
+    results.insert("full_tun_gso_drain".to_string(), bench_full_tun_gso());
     results.insert("full_tap_switch".to_string(), bench_full_tap());
 
     let update = env::var("PERF_UPDATE").is_ok();

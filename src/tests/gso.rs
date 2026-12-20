@@ -611,21 +611,36 @@ fn gso_random_drain_matches_reference_model() {
     for round in 0..120 {
         let mut sim = TunSimulator::new();
         let (node1, node2) = connect_pair(&mut sim, true, true, true);
+        // A UDP input is either a completed datagram or the same datagram as
+        // the kernel reports it with NEEDS_CSUM - the seed in the checksum
+        // field plus the virtio checksum coordinates. Outputs must be
+        // identical either way, so the reference model only tracks the
+        // completed bytes.
         enum Item {
-            Udp(u8, Vec<u8>),
+            Udp(u8, Vec<u8>, Option<Vec<u8>>),
             Gso(GsoMeta, Vec<u8>),
         }
         let nitems = 1 + (xorshift(&mut rng) % 10) as usize;
         let mut items = Vec::new();
         for k in 0..nitems {
+            let partial = xorshift(&mut rng) % 2 == 0;
             match xorshift(&mut rng) % 5 {
                 0 | 1 => {
                     let payload = vec![(k % 250) as u8; 400];
-                    items.push(Item::Udp(0, udp_packet([10, 0, 0, 2], &payload)));
+                    let seed = partial.then(|| udp_packet_seed([10, 0, 0, 2], &payload));
+                    items.push(Item::Udp(0, udp_packet([10, 0, 0, 2], &payload), seed));
                 }
                 2 | 3 => {
                     let payload = vec![(k % 250) as u8; 400];
-                    items.push(Item::Udp(1, udp_packet_ports([10, 0, 0, 2], &payload, 5555, 6666)));
+                    // Ports are not part of the pseudo-header seed, so patching
+                    // them into the seed frame needs no checksum fixup.
+                    let seed = partial.then(|| {
+                        let mut p = udp_packet_seed([10, 0, 0, 2], &payload);
+                        p[20..22].copy_from_slice(&5555u16.to_be_bytes());
+                        p[22..24].copy_from_slice(&6666u16.to_be_bytes());
+                        p
+                    });
+                    items.push(Item::Udp(1, udp_packet_ports([10, 0, 0, 2], &payload, 5555, 6666), seed));
                 }
                 _ => {
                     let (meta, frame) = tcp_gso_frame(2);
@@ -648,12 +663,12 @@ fn gso_random_drain_matches_reference_model() {
                     expected.push(Expect::TcpAgg(frame.clone()));
                     idx += 1;
                 }
-                Item::Udp(flow, _) => {
+                Item::Udp(flow, pkt, _) => {
                     let flow = *flow;
                     let mut j = idx;
                     let mut merged_payload: Vec<u8> = Vec::new();
                     while j < items.len() {
-                        if let Item::Udp(f, pkt) = &items[j] {
+                        if let Item::Udp(f, pkt, _) = &items[j] {
                             if *f == flow {
                                 merged_payload.extend_from_slice(&pkt[28..]);
                                 j += 1;
@@ -665,7 +680,6 @@ fn gso_random_drain_matches_reference_model() {
                     if j - idx >= 2 {
                         expected.push(Expect::UdpAgg(merged_payload, j - idx));
                     } else {
-                        let Item::Udp(_, pkt) = &items[idx] else { unreachable!() };
                         expected.push(Expect::Plain(pkt.clone()));
                     }
                     idx = j;
@@ -677,7 +691,8 @@ fn gso_random_drain_matches_reference_model() {
             let d = sim.get_node(node1).device();
             for item in &items {
                 match item {
-                    Item::Udp(_, pkt) => d.put_inbound(pkt.clone()),
+                    Item::Udp(_, pkt, None) => d.put_inbound(pkt.clone()),
+                    Item::Udp(_, _, Some(seed)) => d.put_inbound_partial(seed.clone(), (20, 6)),
                     Item::Gso(meta, frame) => d.put_inbound_gso(*meta, frame.clone()),
                 }
             }
