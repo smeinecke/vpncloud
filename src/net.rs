@@ -7,7 +7,7 @@ use std::{
     io::{self, ErrorKind},
     net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket},
     os::unix::io::{AsRawFd, RawFd},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
 use super::util::{MockTimeSource, MsgBuffer, Time, TimeSource};
@@ -123,6 +123,28 @@ pub trait Socket: AsRawFd + Sized {
         }
         Ok(sent)
     }
+    /// Sends `segments` to `addr` as consecutive wire datagrams, preferring
+    /// a single UDP_SEGMENT-offloaded send where the platform supports it.
+    /// The segments must all have the same length. Returns the number of
+    /// segments sent; the wire result is identical either way, so callers
+    /// only need the count for accounting. The default implementation sends
+    /// the segments one by one.
+    fn send_segmented(&mut self, segments: &[&[u8]], addr: SocketAddr) -> Result<usize, io::Error> {
+        let mut sent = 0;
+        for seg in segments {
+            match self.send(seg, addr) {
+                Ok(written) if written == seg.len() => sent += 1,
+                Ok(_) => return Err(io::Error::new(ErrorKind::Other, "Sent out truncated packet")),
+                Err(e) => {
+                    if sent > 0 {
+                        return Ok(sent);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(sent)
+    }
     fn send(&mut self, data: &[u8], addr: SocketAddr) -> Result<usize, io::Error>;
     fn address(&self) -> Result<SocketAddr, io::Error>;
     fn create_port_forwarding(&self) -> Option<PortForwarding>;
@@ -198,6 +220,77 @@ fn socket_addr_to_sockaddr(addr: SocketAddr) -> libc::sockaddr_in6 {
         sin6_addr: libc::in6_addr { s6_addr: ip.octets() },
         sin6_scope_id: 0,
     }
+}
+
+/// Process-wide cache of kernel UDP_SEGMENT support: tri-state unknown,
+/// supported, unsupported. Support is a kernel property identical for all
+/// sockets, so a global is correct even across rebinds.
+#[cfg(target_os = "linux")]
+static UDPSEG_SUPPORT: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(target_os = "linux")]
+fn udpseg_unsupported() -> bool {
+    UDPSEG_SUPPORT.load(Ordering::SeqCst) == 2
+}
+
+#[cfg(target_os = "linux")]
+fn mark_udpseg_unsupported() {
+    UDPSEG_SUPPORT.store(2, Ordering::SeqCst);
+}
+
+/// Sends one UDP datagram carrying `segments` concatenated, tagged with
+/// the UDP_SEGMENT control message so the kernel splits it into one wire
+/// datagram per segment. All segments must have the same length and the
+/// total must not exceed what the kernel accepts for one datagram.
+#[cfg(target_os = "linux")]
+fn send_udpseg(fd: RawFd, segments: &[&[u8]], addr: SocketAddr) -> Result<(), io::Error> {
+    // UDP_SEGMENT is a stable kernel ABI constant (since 4.18) that the
+    // libc crate does not expose for gnu targets.
+    const UDP_SEGMENT: libc::c_int = 103;
+    debug_assert!(segments.len() >= 2);
+    let seg_len = segments[0].len() as u16;
+    debug_assert!(segments.iter().all(|s| s.len() == seg_len as usize));
+    debug_assert!(segments.len() <= 128);
+    let mut name = socket_addr_to_sockaddr(addr);
+    let mut iovecs: [libc::iovec; 128] = unsafe { std::mem::zeroed() };
+    for (i, seg) in segments.iter().enumerate() {
+        iovecs[i] = libc::iovec { iov_base: seg.as_ptr() as *mut libc::c_void, iov_len: seg.len() };
+    }
+    let mut control = [0u8; unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as _) } as usize];
+    let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+    hdr.msg_name = &mut name as *mut libc::sockaddr_in6 as *mut libc::c_void;
+    hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+    hdr.msg_iov = iovecs.as_mut_ptr();
+    hdr.msg_iovlen = segments.len();
+    hdr.msg_control = control.as_mut_ptr() as *mut libc::c_void;
+    hdr.msg_controllen = control.len();
+    // Safety: the control buffer is large enough for one cmsg header plus
+    // the u16 payload per CMSG_SPACE, and the header/data pointers stay
+    // within it. The iovecs point at the caller's segments which outlive
+    // the syscall.
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&hdr);
+        (*cmsg).cmsg_level = libc::SOL_UDP;
+        (*cmsg).cmsg_type = UDP_SEGMENT;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u16>() as _) as usize;
+        std::ptr::write(libc::CMSG_DATA(cmsg) as *mut u16, seg_len);
+    }
+    let ret = loop {
+        let ret = unsafe { libc::sendmsg(fd, &hdr, 0) };
+        if ret >= 0 {
+            break ret as usize;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != ErrorKind::Interrupted {
+            return Err(err);
+        }
+    };
+    let total: usize = segments.iter().map(|s| s.len()).sum();
+    if ret != total {
+        return Err(io::Error::new(ErrorKind::Other, "Sent out truncated packet"));
+    }
+    UDPSEG_SUPPORT.store(1, Ordering::SeqCst);
+    Ok(())
 }
 
 impl Socket for UdpSocket {
@@ -294,6 +387,69 @@ impl Socket for UdpSocket {
             }
         };
         Ok(ret)
+    }
+
+    /// Combines equal-length segments into as few UDP_SEGMENT-offloaded
+    /// sends as possible. Each send covers at most `UDPSEG_MAX_TOTAL` bytes
+    /// because the kernel rejects larger datagrams with EMSGSIZE even when
+    /// they would be segmented before hitting the wire. Kernels without
+    /// UDP_SEGMENT support (pre-4.18) answer with EINVAL or ENOPROTOOPT; the
+    /// first such error disables the offload process-wide (it is a kernel
+    /// property) and the segments go out as plain datagrams.
+    #[cfg(target_os = "linux")]
+    fn send_segmented(&mut self, segments: &[&[u8]], addr: SocketAddr) -> Result<usize, io::Error> {
+        const UDPSEG_MAX_TOTAL: usize = 65507;
+        if segments.is_empty() {
+            return Ok(0);
+        }
+        let seg_len = segments[0].len();
+        let mut sent = 0;
+        while sent < segments.len() {
+            if udpseg_unsupported() {
+                break;
+            }
+            let mut total = 0;
+            let mut n = 0;
+            while sent + n < segments.len() && total + seg_len <= UDPSEG_MAX_TOTAL && n < 128 {
+                total += seg_len;
+                n += 1;
+            }
+            if n < 2 {
+                break;
+            }
+            match send_udpseg(self.as_raw_fd(), &segments[sent..sent + n], addr) {
+                Ok(()) => sent += n,
+                Err(e) => {
+                    if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOPROTOOPT)) {
+                        mark_udpseg_unsupported();
+                        warn!("UDP_SEGMENT not supported by this kernel, using plain sends: {}", e);
+                        break;
+                    }
+                    if sent > 0 {
+                        return Ok(sent);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if sent == segments.len() {
+            return Ok(sent);
+        }
+        // Plain sends for the remainder: kernels without the offload and
+        // leftover chunks of a single segment both land here.
+        while sent < segments.len() {
+            match self.send(segments[sent], addr) {
+                Ok(written) if written == segments[sent].len() => sent += 1,
+                Ok(_) => return Err(io::Error::new(ErrorKind::Other, "Sent out truncated packet")),
+                Err(e) => {
+                    if sent > 0 {
+                        return Ok(sent);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(sent)
     }
 
     fn send(&mut self, data: &[u8], addr: SocketAddr) -> Result<usize, io::Error> {
@@ -599,6 +755,47 @@ mod tests {
         receiver4.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
         let (len, _) = receiver4.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..len], b"v4test");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn send_segmented_udp() {
+        // Real-kernel verification of the UDP_SEGMENT control message: the
+        // receiver must observe the individual segments as ordinary
+        // datagrams, byte-exact and in order. Loopback performs software
+        // segmentation, so no special hardware is needed.
+        let receiver = std::net::UdpSocket::bind("[::1]:0").unwrap();
+        let recv_addr = receiver.local_addr().unwrap();
+        receiver.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        let mut sender = std::net::UdpSocket::bind("[::]:0").unwrap();
+        let segs: Vec<Vec<u8>> = (0..5).map(|i| vec![i as u8; 1400]).collect();
+        let refs: Vec<&[u8]> = segs.iter().map(|s| s as &[u8]).collect();
+        let sent = Socket::send_segmented(&mut sender, &refs, recv_addr).unwrap();
+        assert_eq!(sent, 5);
+        let mut buf = [0u8; 2048];
+        for i in 0..5 {
+            let (len, _) = receiver.recv_from(&mut buf).unwrap();
+            assert_eq!(len, 1400);
+            assert_eq!(&buf[..len], &segs[i][..], "segment {} byte-exact and in order", i);
+        }
+        // Chunking: 50 segments of 1400 bytes exceed the 65507 byte
+        // single-datagram ceiling, so the implementation must split them
+        // into multiple offloaded sends without losing or corrupting any.
+        let segs: Vec<Vec<u8>> = (0..50).map(|i| vec![i as u8; 1400]).collect();
+        let refs: Vec<&[u8]> = segs.iter().map(|s| s as &[u8]).collect();
+        let sent = Socket::send_segmented(&mut sender, &refs, recv_addr).unwrap();
+        assert_eq!(sent, 50);
+        for i in 0..50 {
+            let (len, _) = receiver.recv_from(&mut buf).unwrap();
+            assert_eq!(len, 1400);
+            assert_eq!(&buf[..len], &segs[i][..], "chunked segment {} intact", i);
+        }
+        // A single segment falls back to a plain send transparently.
+        let one: Vec<&[u8]> = vec![b"single"];
+        let sent = Socket::send_segmented(&mut sender, &one, recv_addr).unwrap();
+        assert_eq!(sent, 1);
+        let (len, _) = receiver.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..len], b"single");
     }
 
     #[test]

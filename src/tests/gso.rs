@@ -833,3 +833,38 @@ fn udpseg_eligibility_counts_same_peer_runs() {
     assert_eq!(5 * wire100, sender.udpseg_eligible_bytes, "eligible bytes cover both runs");
     while sim.pop_outbound_frame(node2).is_some() {}
 }
+
+#[test]
+fn udpseg_combining_preserves_wire_order() {
+    // Runs mixed with isolated datagrams must reach the receiver in exact
+    // original order even though the runs travel as combined segmented
+    // sends: UDP_SEGMENT is receiver-transparent, so the mock socket's
+    // expansion is what a peer kernel would observe.
+    let mut sim = TunSimulator::new();
+    let (node1, node2) = connect_pair(&mut sim, true, true, true);
+    // Sequence: run of three 100-byte, one isolated 60-byte, run of two
+    // 100-byte, one isolated 100-byte that joins nothing because a 60-byte
+    // datagram precedes it... keep it simpler: tag every datagram with a
+    // sequence byte and verify the receiver sees 0,1,2,3,4,5 in order.
+    {
+        let d = sim.get_node(node1).device();
+        // port, payload size, sequence tag; payload byte at offset 0 is the tag
+        for (i, (port, size)) in [(5001u16, 100usize), (5002, 100), (5003, 100), (5004, 60), (5005, 100), (5006, 100)].iter().enumerate() {
+            let payload = vec![i as u8; *size];
+            d.put_inbound(udp_packet_port([10, 0, 0, 2], *port, &payload));
+        }
+    }
+    sim.fire_device_event(node1);
+    sim.simulate_all_messages();
+    let mut order = vec![];
+    while let Some((meta, frame)) = sim.pop_outbound_frame(node2) {
+        assert!(meta.is_none(), "small datagrams are not segmented at the device");
+        // UDP payload starts after IPv4 header (20 bytes) + UDP header (8)
+        order.push(frame[28]);
+    }
+    assert_eq!(order, vec![0, 1, 2, 3, 4, 5], "exact original order at the receiver");
+    // the combining counters prove the runs actually took the offloaded path
+    let sender = sim.get_node(node1).path_counters();
+    assert_eq!(2, sender.udpseg_gso_sends, "two runs combined");
+    assert_eq!(5, sender.udpseg_gso_segments, "five datagrams carried in them");
+}

@@ -182,21 +182,18 @@ impl SendStage {
         self.pending += 1;
     }
 
-    /// Sends all staged datagrams in a single batched syscall. Errors are
-    /// logged and the remaining datagrams are dropped, matching the previous
-    /// per-datagram best-effort behavior.
+    /// Sends all staged datagrams. Maximal runs of consecutive same-peer
+    /// equal-length plain DATA datagrams go out as UDP_SEGMENT-offloaded
+    /// combined sends; everything else uses the batched syscall path in
+    /// order around them. Errors are logged and the remaining datagrams are
+    /// dropped, matching the previous per-datagram best-effort behavior.
     fn flush<S: Socket>(&mut self, socket: &mut S, counters: &mut crate::traffic::PathCounters) {
         if self.pending == 0 {
             return;
         }
         let count = self.pending;
-        let mut msgs: SmallVec<[&[u8]; SEND_BATCH_SIZE]> = SmallVec::new();
-        for buf in self.bufs.iter().take(count) {
-            msgs.push(buf.message());
-        }
         counters.count_send_flush(count);
-        // UDP_SEGMENT eligibility scan: maximal runs of consecutive same-peer
-        // equal-length plain DATA datagrams are what grouping could coalesce.
+        let mut group_start = 0;
         let mut i = 0;
         while i < count {
             if !self.data[i] {
@@ -209,17 +206,51 @@ impl SendStage {
                 j += 1;
             }
             counters.count_udpseg_run(j - i, len as u64);
-            i = j;
+            if j - i >= 2 {
+                self.flush_plain(socket, counters, group_start, i);
+                let addr = self.addrs[i];
+                let mut segs: SmallVec<[&[u8]; SEND_BATCH_SIZE]> = SmallVec::new();
+                for buf in self.bufs[i..j].iter() {
+                    segs.push(buf.message());
+                }
+                counters.udpseg_gso_segments += (j - i) as u64;
+                counters.udpseg_gso_sends += 1;
+                match socket.send_segmented(&segs, addr) {
+                    Ok(sent) if sent == j - i => (),
+                    Ok(sent) => {
+                        counters.send_short += 1;
+                        error!("Only {} of {} segmented datagrams were sent", sent, j - i)
+                    }
+                    Err(e) => error!("IOError when sending segmented datagrams: {}", e),
+                }
+                i = j;
+                group_start = j;
+            } else {
+                i = j;
+            }
         }
-        match socket.send_batch(&msgs, &self.addrs[..count]) {
-            Ok(sent) if sent == count => (),
+        self.flush_plain(socket, counters, group_start, count);
+        self.pending = 0;
+    }
+
+    /// Sends the staged datagrams `from..to` through the batched syscall
+    /// path, in order.
+    fn flush_plain<S: Socket>(&mut self, socket: &mut S, counters: &mut crate::traffic::PathCounters, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        let mut msgs: SmallVec<[&[u8]; SEND_BATCH_SIZE]> = SmallVec::new();
+        for buf in self.bufs[from..to].iter() {
+            msgs.push(buf.message());
+        }
+        match socket.send_batch(&msgs, &self.addrs[from..to]) {
+            Ok(sent) if sent == to - from => (),
             Ok(sent) => {
                 counters.send_short += 1;
-                error!("Only {} of {} batched datagrams were sent", sent, count)
+                error!("Only {} of {} batched datagrams were sent", sent, to - from)
             }
             Err(e) => error!("IOError when sending batched datagrams: {}", e),
         }
-        self.pending = 0;
     }
 }
 
