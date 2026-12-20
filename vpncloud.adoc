@@ -232,7 +232,12 @@ vpncloud - Peer-to-peer VPN
   device and IP-level fragmentation on the daemon socket; peers without
   the feature or an encrypted session keep receiving ordinary packets.
   This flag opts the node out entirely: it advertises no support and
-  rejects aggregate messages.
+  rejects aggregate messages. Note that wire datagrams larger than the
+  underlay MTU are fragmented at IP level - a maximum-size aggregate
+  crosses the network as about eleven fragments and dropping any one of
+  them loses the whole datagram. On lossy or fragment-filtering
+  underlays this amplification can outweigh the throughput gain; opt out
+  with this flag in such environments.
 
 *--hook <script>*::
   Call the given script on an event. If the script is in the format *event:script*,
