@@ -41,7 +41,7 @@ fn baseline_path() -> String {
     env::var("PERF_BASELINE")
         .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/benches/perf_baseline.txt").to_string())
 }
-const SAMPLES: usize = 5;
+const SAMPLES: usize = 7;
 const MIN_TIME: Duration = Duration::from_millis(100);
 
 fn black_box<T>(v: T) -> T {
@@ -62,7 +62,12 @@ fn measure<F: FnMut()>(mut f: F) -> f64 {
         }
         iters *= 4;
     }
-    // SAMPLES medians
+    // Take the minimum over SAMPLES, not the median: interference only ever
+    // slows a measurement down, so the fastest sample is the one least
+    // contaminated by noisy neighbors on shared CI runners. The median
+    // cannot cope when a noise spike spans several samples - which is
+    // exactly what happens to nanosecond-scale measurements like
+    // table_lookup_cold on busy runners.
     let mut samples = Vec::with_capacity(SAMPLES);
     for _ in 0..SAMPLES {
         let start = Instant::now();
@@ -72,7 +77,7 @@ fn measure<F: FnMut()>(mut f: F) -> f64 {
         samples.push(start.elapsed().as_nanos() as f64 / iters as f64);
     }
     samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    samples[SAMPLES / 2]
+    samples[0]
 }
 
 fn bench_crypto(algo: &'static aead::Algorithm) -> f64 {

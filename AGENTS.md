@@ -36,10 +36,11 @@ PERF_TOLERANCE_PCT=30 cargo bench --bench perf_gate
 
 `benches/perf_baseline.txt` is machine-specific; fair comparisons are
 same-run. `cargo bench --bench criterion` runs the criterion benches.
-The `table_lookup_cold` measurement flakes on shared CI runners (single
-outlier runs 40+ percent over baseline while everything else stays
-flat); a rerun clears it, so check whether the failure is isolated to
-that bench before believing a regression. Tracked in issue #55.
+The gate scores each bench by the minimum of 7 samples because
+interference only ever inflates a measurement. Nanosecond-scale benches
+(cache effects, table lookups) can still move on very noisy shared
+runners; if a single bench spikes while everything else stays flat,
+treat it as runner noise and rerun before believing a regression.
 Both bench crates include sources via `benches/.code.rs`, so they see
 the `#[cfg(test)]` simulator internals.
 
