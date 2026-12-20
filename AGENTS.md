@@ -77,6 +77,23 @@ Facts learned from measuring real daemon CPU in the e2e environment
   (about 500 ns when actually written) hit every broadcast packet before
   the scratch-buffer reuse.
 
+Kernel facts learned empirically (linux, verified on 6.x):
+
+- UDP_SEGMENT cmsgs work on IPv4, IPv6 and IPv4-mapped IPv6 sockets, but
+  the kernel rejects the send with EMSGSIZE when a segment would itself
+  need fragmentation: gso_size plus IP/UDP headers must fit the path MTU
+  regardless of the IP_MTU_DISCOVER setting (1472 passes on MTU 1500,
+  1473 fails). The daemon's segmented-send path therefore falls back to
+  plain sends for oversized runs.
+- A single UDP_SEGMENT datagram may not exceed about 65507 bytes total
+  even though it never hits the wire as one datagram.
+
+Measurement harnesses: `contrib/e2e/measure-udpseg.sh` (traffic-shape
+eligibility counts) and `contrib/e2e/bench-udpseg.sh` (throughput, CPU
+per delivered byte, latency under load) run in the privileged e2e-style
+container; mount different daemon binaries over /usr/local/bin/vpncloud
+to compare builds.
+
 For callgrind profiling, build a bench target with `harness = false`
 that loops the simulator hot path - otherwise the binary runs the unit
 test harness instead. Symbols need `RUSTFLAGS="-C strip=none"` because
