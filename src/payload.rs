@@ -2,7 +2,11 @@
 // Copyright (C) 2015-2021  Dennis Schwerdel
 // This software is licensed under GPL-3 or newer (see LICENSE.md)
 
-use crate::{error::Error, types::Address};
+use crate::{
+    error::Error,
+    gso::{GsoMeta, GSO_UDP_L4, VIRTIO_F_NEEDS_CSUM},
+    types::Address,
+};
 
 pub trait Protocol: Sized {
     fn parse(_: &[u8]) -> Result<(Address, Address), Error>;
@@ -304,5 +308,354 @@ pub fn fix_partial_checksum(data: &mut [u8], csum_start: u16, csum_offset: u16) 
     if i < payload.len() {
         sum += (payload[i] as u32) << 8;
     }
-    data[csum_at..csum_at + 2].copy_from_slice(&fold_checksum(sum).to_be_bytes());
+    let mut check = fold_checksum(sum);
+    // UDP has no representation for a computed checksum of zero; transmit the
+    // all-ones equivalent. TCP and disabled (zero field) checksums are
+    // unchanged.
+    let is_udp = match data.first().map(|b| b >> 4) {
+        Some(4) => csum_start == 20 && data[9] == 17,
+        Some(6) => csum_start == 40 && data[6] == 17,
+        _ => false,
+    };
+    if is_udp && check == 0 {
+        check = 0xffff;
+    }
+    data[csum_at..csum_at + 2].copy_from_slice(&check.to_be_bytes());
+}
+
+fn read_u16(data: &[u8]) -> u16 {
+    u16::from_be_bytes([data[0], data[1]])
+}
+
+/// Folds a 32-bit checksum accumulator to 16 bits without complementing.
+fn fold_sum(mut sum: u32) -> u16 {
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum as u16
+}
+
+fn sum16(data: &[u8]) -> u32 {
+    let mut sum = 0u32;
+    let mut chunks = data.chunks_exact(2);
+    for c in &mut chunks {
+        sum += read_u16(c) as u32;
+    }
+    let rem = chunks.remainder();
+    if let Some(&b) = rem.first() {
+        sum += (b as u32) << 8;
+    }
+    sum
+}
+
+/// Folds the pseudo-header of `pkt` (IPv4/IPv6 + UDP at offset `iph`) plus the
+/// transport bytes into the value a finished or seeded UDP checksum field
+/// must contain.
+fn udp_pseudo_and_transport(pkt: &[u8], iph: usize) -> u32 {
+    let is_v6 = pkt[0] >> 4 == 6;
+    let (src, dst) = if is_v6 { (&pkt[8..24], &pkt[24..40]) } else { (&pkt[12..16], &pkt[16..20]) };
+    let mut sum = sum16(src) + sum16(dst);
+    sum += 17; // IPPROTO_UDP
+    sum += (pkt.len() - iph) as u32;
+    sum + sum16(&pkt[iph..])
+}
+
+/// Returns `(header_end, payload_len)` for a mergeable UDP datagram, or `None`
+/// when the packet is not a simple unfragmented IPv4/IPv6 UDP datagram with
+/// consistent lengths and a non-empty payload.
+pub(crate) fn udp_segment(pkt: &[u8]) -> Option<(usize, usize)> {
+    match pkt.first().map(|b| b >> 4)? {
+        4 => {
+            // no options, UDP, not fragmented, consistent lengths
+            if pkt.len() < 28 || pkt[0] & 0x0f != 5 || pkt[9] != 17 {
+                return None;
+            }
+            if pkt[6] & 0x3f != 0 || pkt[7] != 0 {
+                return None;
+            }
+            if read_u16(&pkt[2..4]) as usize != pkt.len() || read_u16(&pkt[24..26]) as usize != pkt.len() - 20 {
+                return None;
+            }
+            if pkt.len() <= 28 {
+                return None;
+            }
+            Some((28, pkt.len() - 28))
+        }
+        6 => {
+            if pkt.len() < 48 || pkt[6] != 17 {
+                return None;
+            }
+            if read_u16(&pkt[4..6]) as usize + 40 != pkt.len() || read_u16(&pkt[44..46]) as usize != pkt.len() - 40 {
+                return None;
+            }
+            if pkt.len() <= 48 {
+                return None;
+            }
+            Some((48, pkt.len() - 48))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `a` and `b` belong to one UDP flow and can be merged. Both are
+/// outputs of `udp_segment` (headers end at `hdr`).
+fn udp_same_flow(a: &[u8], b: &[u8], hdr: usize) -> bool {
+    if hdr == 48 {
+        // IPv6: version+traffic class, flow label, hop limit, addresses, ports
+        a[0] == b[0]
+            && a[1] >> 4 == b[1] >> 4
+            && a[1] & 0x0f == b[1] & 0x0f
+            && a[2..4] == b[2..4]
+            && a[7] == b[7]
+            && a[8..44] == b[8..44]
+    } else {
+        // IPv4: DSCP/ECN, flags (DF), TTL, addresses, ports
+        a[1] == b[1] && a[6] >> 5 == b[6] >> 5 && a[8] == b[8] && a[12..24] == b[12..24]
+    }
+}
+
+/// Whether the checksum of a mergeable UDP packet is usable: a packet that
+/// still carries a `NEEDS_CSUM` partial seed must hold the pseudo-header sum
+/// of its own datagram; a completed checksum must verify. Disabled checksums
+/// (zero field) are excluded.
+fn udp_checksum_ok(pkt: &[u8], iph: usize, partial: Option<(u16, u16)>) -> bool {
+    let field = read_u16(&pkt[iph + 6..]);
+    if let Some((csum_start, csum_offset)) = partial {
+        if csum_start as usize != iph || csum_offset != 6 {
+            return false;
+        }
+        // the seed is the folded pseudo-header sum of this datagram
+        let mut sum = 0u32;
+        let is_v6 = pkt[0] >> 4 == 6;
+        let (src, dst) = if is_v6 { (&pkt[8..24], &pkt[24..40]) } else { (&pkt[12..16], &pkt[16..20]) };
+        sum += sum16(src) + sum16(dst) + 17 + (pkt.len() - iph) as u32;
+        return field == fold_sum(sum);
+    }
+    field != 0 && fold_sum(udp_pseudo_and_transport(pkt, iph)) == 0xffff
+}
+
+/// How many leading packets form one UDP GSO aggregate, or 0 when fewer than
+/// two match. `max_len` is the largest inner IP packet of the aggregate.
+///
+/// The first packet's payload length becomes `gso_size`: every merged datagram
+/// must have a payload at most that long, and a shorter one can only be the
+/// tail of the train, matching the kernel rule that a short segment ends
+/// segmentation. All members must share the flow (endpoints, DSCP/ECN, IPv4
+/// flags, IPv6 traffic class, flow label and TTL/hop-limit) and carry a valid
+/// partial seed or completed checksum; disabled checksums are excluded. For
+/// IPv4 without DF the IDs must be consecutive so the kernel's sequential IDs
+/// on split match the originals. `partials` mirrors `pkts` with the
+/// `NEEDS_CSUM` offsets reported by the device (`None` for completed
+/// checksums).
+pub fn udp_gso_span(pkts: &[&[u8]], partials: &[Option<(u16, u16)>], max_len: usize) -> usize {
+    debug_assert_eq!(pkts.len(), partials.len());
+    if pkts.len() < 2 || max_len < 28 {
+        return 0;
+    }
+    let Some((hdr, payload)) = udp_segment(pkts[0]) else { return 0 };
+    if payload == 0 || payload > u16::MAX as usize {
+        return 0;
+    }
+    let iph = hdr - 8;
+    let is_v4 = pkts[0][0] >> 4 == 4;
+    let df = is_v4 && pkts[0][6] & 0x40 != 0;
+    if !udp_checksum_ok(pkts[0], iph, partials[0]) {
+        return 0;
+    }
+    let mut total = pkts[0].len();
+    let mut n = 1usize;
+    let mut short = false;
+    let mut prev_id = if is_v4 { read_u16(&pkts[0][4..6]) } else { 0 };
+    for (pkt, partial) in pkts.iter().zip(partials.iter()).skip(1) {
+        let Some((hdr2, payload2)) = udp_segment(pkt) else { break };
+        if hdr2 != hdr || !udp_same_flow(pkts[0], pkt, hdr) || short || payload2 > payload {
+            break;
+        }
+        let add = pkt.len() - hdr;
+        if add != payload2 || total + add > max_len || n >= crate::gso::GSO_SPLIT_BUFS {
+            break;
+        }
+        if is_v4 && !df {
+            let id = read_u16(&pkt[4..6]);
+            if id != prev_id.wrapping_add(1) {
+                break;
+            }
+            prev_id = id;
+        }
+        if !udp_checksum_ok(pkt, iph, *partial) {
+            break;
+        }
+        if payload2 < payload {
+            short = true;
+        }
+        total += add;
+        n += 1;
+    }
+    if n >= 2 {
+        n
+    } else {
+        0
+    }
+}
+
+/// Rewrites `pkt` as one UDP_L4 aggregate and returns the metadata for it.
+///
+/// `pkt` holds the first packet with full headers followed by the appended
+/// payloads of the other datagrams. `hdr` is the IP+UDP header length and
+/// `gso_size` is one segment's UDP payload. The checksum field receives the
+/// folded pseudo-header sum with no final inversion - the `CHECKSUM_PARTIAL`
+/// value the kernel combines with each segment.
+pub fn seal_udp_gso(pkt: &mut [u8], hdr: usize, gso_size: usize) -> Option<GsoMeta> {
+    if hdr < 28 || gso_size == 0 || gso_size > u16::MAX as usize || pkt.len() < hdr + gso_size || pkt.len() > 65535 {
+        return None;
+    }
+    let iph = hdr - 8;
+    let udp_len = pkt.len() - iph;
+    if udp_len > u16::MAX as usize {
+        return None;
+    }
+    let v6 = match pkt[0] >> 4 {
+        4 => false,
+        6 => true,
+        _ => return None,
+    };
+    pkt[iph + 4..iph + 6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    let pseudo = if v6 {
+        if iph != 40 {
+            return None;
+        }
+        pkt[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+        let mut sum = sum16(&pkt[8..24]) + sum16(&pkt[24..40]);
+        sum += 17 + udp_len as u32;
+        fold_sum(sum)
+    } else {
+        if iph != 20 || pkt.len() > u16::MAX as usize {
+            return None;
+        }
+        let total = pkt.len() as u16;
+        pkt[2..4].copy_from_slice(&total.to_be_bytes());
+        pkt[10] = 0;
+        pkt[11] = 0;
+        let ip_sum = internet_checksum(&pkt[..iph]);
+        pkt[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+        let mut sum = sum16(&pkt[12..16]) + sum16(&pkt[16..20]);
+        sum += 17 + udp_len as u32;
+        fold_sum(sum)
+    };
+    pkt[iph + 6..iph + 8].copy_from_slice(&pseudo.to_be_bytes());
+    Some(GsoMeta {
+        flags: VIRTIO_F_NEEDS_CSUM,
+        gso_type: GSO_UDP_L4,
+        hdr_len: hdr as u16,
+        gso_size: gso_size as u16,
+        csum_start: iph as u16,
+        csum_offset: 6,
+    })
+}
+
+#[cfg(test)]
+mod gso_tests {
+    use super::*;
+
+    fn sum16t(data: &[u8]) -> u32 {
+        let mut sum: u32 = data.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]]) as u32).sum();
+        if data.len() % 2 == 1 {
+            sum += (*data.last().unwrap() as u32) << 8;
+        }
+        sum
+    }
+
+    /// A completed IPv4 UDP datagram 10.0.0.1:1234 -> `dst`:4321.
+    fn udp_pkt(dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        udp_pkt_id(dst, payload, 0)
+    }
+
+    fn udp_pkt_id(dst: [u8; 4], payload: &[u8], id: u16) -> Vec<u8> {
+        let len = 28 + payload.len();
+        let mut p = vec![0u8; len];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+        p[4..6].copy_from_slice(&id.to_be_bytes());
+        p[6] = 0x40; // DF
+        p[8] = 64;
+        p[9] = 17;
+        p[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        p[16..20].copy_from_slice(&dst);
+        fix_ipv4_checksums(&mut p);
+        p[20..22].copy_from_slice(&1234u16.to_be_bytes());
+        p[22..24].copy_from_slice(&4321u16.to_be_bytes());
+        p[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        p[28..].copy_from_slice(payload);
+        let sum = sum16t(&p[12..20]) + 17 + (8 + payload.len()) as u32 + sum16t(&p[20..]);
+        let csum = !fold_sum(sum);
+        p[26..28].copy_from_slice(&(if csum == 0 { 0xffff } else { csum }).to_be_bytes());
+        p
+    }
+
+    #[test]
+    fn udp_gso_span_accepts_same_flow() {
+        let p1 = udp_pkt([10, 0, 0, 2], &[0x11; 500]);
+        let p2 = udp_pkt([10, 0, 0, 2], &[0x22; 500]);
+        let none = [None, None];
+        assert_eq!(2, udp_gso_span(&[&p1, &p2], &none, 16000));
+    }
+
+    #[test]
+    fn udp_gso_span_rejects() {
+        let p1 = udp_pkt([10, 0, 0, 2], &[0x11; 500]);
+        let p2 = udp_pkt([10, 0, 0, 3], &[0x22; 500]); // different destination
+        let tcp = {
+            let mut t = udp_pkt([10, 0, 0, 2], &[0x22; 500]);
+            t[9] = 6;
+            t
+        };
+        let bad_csum = {
+            let mut t = udp_pkt([10, 0, 0, 2], &[0x22; 500]);
+            t[26] ^= 0xff;
+            t
+        };
+        let none = [None, None];
+        // fewer than two mergeable packets leave nothing to aggregate
+        assert_eq!(0, udp_gso_span(&[&p1, &p2], &none, 16000));
+        assert_eq!(0, udp_gso_span(&[&p1, &tcp], &none, 16000));
+        assert_eq!(0, udp_gso_span(&[&p1, &bad_csum], &none, 16000));
+        // a lone packet never aggregates
+        assert_eq!(0, udp_gso_span(&[&p1], &[None], 16000));
+        // the aggregate must fit the cap
+        assert_eq!(0, udp_gso_span(&[&p1, &p1.clone()], &none, 700));
+    }
+
+    #[test]
+    fn udp_gso_span_short_tail_only_at_end() {
+        let p1 = udp_pkt([10, 0, 0, 2], &[0x11; 500]);
+        let short = udp_pkt([10, 0, 0, 2], &[0x22; 300]);
+        // a shorter datagram may close the train
+        assert_eq!(2, udp_gso_span(&[&p1, &short], &[None, None], 16000));
+        // but a full datagram after a short one does not join
+        let p3 = udp_pkt([10, 0, 0, 2], &[0x33; 500]);
+        assert_eq!(2, udp_gso_span(&[&p1, &short, &p3], &[None, None, None], 16000));
+        // and a longer datagram breaks the train
+        let long = udp_pkt([10, 0, 0, 2], &[0x44; 600]);
+        assert_eq!(0, udp_gso_span(&[&short, &long], &[None, None], 16000));
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    #[test]
+    fn udp_merge_seal_split_roundtrip() {
+        // sequential IP IDs, as the kernel assigns to segments on split
+        let p1 = udp_pkt_id([10, 0, 0, 2], &[0x11; 500], 0);
+        let p2 = udp_pkt_id([10, 0, 0, 2], &[0x22; 400], 1);
+        let mut agg = p1.clone();
+        agg.extend_from_slice(&p2[28..]);
+        let meta = seal_udp_gso(&mut agg, 28, 500).expect("seal");
+        assert_eq!(meta.gso_type, crate::gso::GSO_UDP_L4);
+        assert_eq!(meta.hdr_len, 28);
+        assert_eq!(meta.gso_size, 500);
+        let checked = crate::gso::check_frame(&meta, &agg, true).expect("wire frame validates");
+        let mut scratch = crate::gso::SplitScratch::new();
+        let n = scratch.split(checked, &mut agg).expect("split");
+        assert_eq!(n, 2);
+        assert_eq!(scratch.segment(0), &p1[..]);
+        assert_eq!(scratch.segment(1), &p2[..]);
+    }
 }

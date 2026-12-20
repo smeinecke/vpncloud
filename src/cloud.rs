@@ -24,11 +24,12 @@ use crate::{
     beacon::BeaconSerializer,
     config::{Config, DEFAULT_PEER_TIMEOUT, DEFAULT_PORT},
     crypto::{is_init_message, Crypto, MessageResult, PeerCrypto},
-    device::{Device, Type},
+    device::{Device, FrameWrite, Type},
     error::Error,
+    gso::{self, GsoMeta, SplitScratch, GSO_MAX_INNER, GSO_META_LEN},
     messages::{
-        AddrList, NodeInfo, PeerInfo, MESSAGE_TYPE_CLOSE, MESSAGE_TYPE_DATA, MESSAGE_TYPE_KEEPALIVE,
-        MESSAGE_TYPE_NODE_INFO,
+        AddrList, NodeInfo, PeerInfo, FEATURE_DATA_GSO, MESSAGE_TYPE_CLOSE, MESSAGE_TYPE_DATA,
+        MESSAGE_TYPE_DATA_GSO, MESSAGE_TYPE_KEEPALIVE, MESSAGE_TYPE_NODE_INFO,
     },
     net::{is_loopback_ip, mapped_addr, parse_listen, Socket},
     payload::Protocol,
@@ -44,6 +45,19 @@ use crate::{
 };
 
 pub type Hash = ahash::RandomState;
+
+/// Where a payload is routed.
+#[derive(Clone, Copy)]
+enum Dest {
+    /// To a single connected peer.
+    Peer(SocketAddr),
+    /// To every connected peer.
+    Broadcast,
+    /// The table entry pointed at a disconnected peer; a reconnect started.
+    Stale,
+    /// No route and broadcasting is disabled.
+    Drop,
+}
 
 const MAX_RECONNECT_INTERVAL: u16 = 3600;
 const RESOLVE_INTERVAL: Time = 300;
@@ -65,6 +79,8 @@ struct PeerData {
     peer_timeout: u16,
     node_id: NodeId,
     crypto: PeerCrypto<NodeInfo>,
+    /// Optional wire features negotiated with this peer (NodeInfo part 6).
+    features: u16,
 }
 
 #[derive(Clone)]
@@ -210,6 +226,14 @@ pub struct GenericCloud<D: Device, P: Protocol, S: Socket, TS: TimeSource> {
     beacon_serializer: BeaconSerializer<TS>,
     broadcast_scratch: MsgBuffer,
     send_stage: SendStage,
+    /// Whether the daemon socket was prepared for fragmented aggregates;
+    /// `None` until aggregation first becomes possible.
+    gso_socket_ready: Option<bool>,
+    /// Scratch for merging a same-flow UDP run into one aggregate.
+    gso_merge_scratch: MsgBuffer,
+    /// Scratch for injecting split segments of a wire aggregate.
+    inject_scratch: MsgBuffer,
+    gso_split: SplitScratch,
     _dummy_p: PhantomData<P>,
     _dummy_ts: PhantomData<TS>,
 }
@@ -278,12 +302,19 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             beacon_serializer: BeaconSerializer::new(beacon_key),
             broadcast_scratch: MsgBuffer::new(100),
             send_stage: SendStage::new(),
+            gso_socket_ready: None,
+            gso_merge_scratch: MsgBuffer::new(100),
+            inject_scratch: MsgBuffer::new(100),
+            gso_split: SplitScratch::new(),
             crypto,
             config: config.clone(),
             _dummy_p: PhantomData,
             _dummy_ts: PhantomData,
         };
         res.initialize();
+        // Prepare the socket and device for aggregation while still running
+        // privileged and before seccomp restricts exec/setsockopt.
+        res.local_features();
         res
     }
 
@@ -371,6 +402,136 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
         };
         peer.crypto.send_message(type_, msg)?;
         self.send_to(addr, msg)
+    }
+
+    /// The locally supported negotiated wire features.
+    ///
+    /// DATA_GSO requires a TUN with active virtio offload and a direct UDP
+    /// socket. When aggregation first becomes possible the socket is prepared
+    /// for fragmented datagrams and the device GSO limits are raised to
+    /// `GSO_MAX_INNER`; a failed socket setup disables the feature for the
+    /// process lifetime.
+    fn local_features(&mut self) -> u16 {
+        if !self.config.data_gso
+            || self.device.get_type() != Type::Tun
+            || !self.device.offload_capable()
+            || !self.socket.supports_data_gso()
+        {
+            return 0;
+        }
+        if self.gso_socket_ready.is_none() {
+            let ready = match self.socket.enable_fragmentation() {
+                Ok(()) => true,
+                Err(e) => {
+                    warn!("Cannot enable socket fragmentation, disabling data GSO: {}", e);
+                    false
+                }
+            };
+            self.gso_socket_ready = Some(ready);
+            if ready {
+                self.device.request_gso_limit(GSO_MAX_INNER);
+            }
+        }
+        if self.gso_socket_ready == Some(true) {
+            FEATURE_DATA_GSO
+        } else {
+            0
+        }
+    }
+
+    /// Whether DATA_GSO may be used towards `addr`: local support, the peer's
+    /// advertised bit and an established encrypted session.
+    fn is_gso_peer(&mut self, addr: &SocketAddr) -> bool {
+        let local = self.local_features() & FEATURE_DATA_GSO != 0;
+        local
+            && self
+                .peers
+                .get(addr)
+                .is_some_and(|p| p.features & FEATURE_DATA_GSO != 0 && p.crypto.is_encrypted())
+    }
+
+    /// Splits the destinations of `dest` into GSO-capable and legacy peers.
+    #[cfg(target_os = "linux")]
+    fn partition_dests(&mut self, dest: &Dest) -> (SmallVec<[SocketAddr; 16]>, SmallVec<[SocketAddr; 16]>) {
+        let local = self.local_features() & FEATURE_DATA_GSO != 0;
+        let capable_of = |p: &PeerData| {
+            local && p.features & FEATURE_DATA_GSO != 0 && p.crypto.is_encrypted()
+        };
+        let mut capable: SmallVec<[SocketAddr; 16]> = smallvec![];
+        let mut legacy: SmallVec<[SocketAddr; 16]> = smallvec![];
+        match dest {
+            Dest::Peer(addr) => {
+                if self.peers.get(addr).is_some_and(capable_of) {
+                    capable.push(*addr);
+                } else {
+                    legacy.push(*addr);
+                }
+            }
+            Dest::Broadcast => {
+                for (addr, p) in &self.peers {
+                    if capable_of(p) {
+                        capable.push(*addr);
+                    } else {
+                        legacy.push(*addr);
+                    }
+                }
+            }
+            _ => (),
+        }
+        (capable, legacy)
+    }
+
+    /// Encrypts `image` (the full wire payload) for `addr` in the broadcast
+    /// scratch and stages the datagram. Used when `image` already lives in
+    /// an internal scratch buffer and cannot move through `send_msg`.
+    #[cfg(target_os = "linux")]
+    fn send_image(&mut self, addr: SocketAddr, type_: u8, image: &MsgBuffer) {
+        self.broadcast_scratch.clear();
+        self.broadcast_scratch.clone_from(image.message());
+        self.encrypt_and_stage(addr, type_);
+    }
+
+    /// Encrypts the broadcast_scratch contents for `addr` and stages it.
+    #[cfg(target_os = "linux")]
+    fn encrypt_and_stage(&mut self, addr: SocketAddr, type_: u8) {
+        let msg = &mut self.broadcast_scratch;
+        let Some(peer) = self.peers.get_mut(&addr) else {
+            error!("Cannot send to {}, peer disappeared", addr_nice(addr));
+            return;
+        };
+        if let Err(err) = peer.crypto.send_message(type_, msg) {
+            error!("Failed to encrypt message for {}: {}", addr_nice(addr), err);
+            return;
+        }
+        self.traffic.count_out_traffic(addr, msg.len());
+        if self.send_stage.is_full() {
+            self.send_stage.flush(&mut self.socket);
+        }
+        self.send_stage.push(addr, msg.message());
+    }
+
+    /// Sends a GSO wire image (metadata prefix + aggregate) of `data` to
+    /// `addr`, encrypting in place.
+    #[cfg(target_os = "linux")]
+    fn send_data_gso(&mut self, addr: SocketAddr, meta: GsoMeta, data: &mut MsgBuffer) -> Result<(), Error> {
+        if !data.prepend_zero(GSO_META_LEN) {
+            return Err(Error::Message("No space for GSO metadata"));
+        }
+        meta.write(&mut data.message_mut()[..GSO_META_LEN]);
+        self.send_msg(addr, MESSAGE_TYPE_DATA_GSO, data)
+    }
+
+    /// Completes the pending checksum work of an ordinary packet: the partial
+    /// checksum of a NEEDS_CSUM frame first, then the IPv4 header checksum of
+    /// a GSO-split segment.
+    fn complete_checksums(data: &mut MsgBuffer, partial: Option<(u16, u16)>) {
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+        if let Some((csum_start, csum_offset)) = partial {
+            crate::payload::fix_partial_checksum(data.message_mut(), csum_start, csum_offset);
+        }
+        #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
+        let _ = partial;
+        crate::payload::fix_ipv4_checksums(data.message_mut());
     }
 
     /// Computes the locally detected addresses: configured advertise
@@ -476,7 +637,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
         Ok(())
     }
 
-    fn create_node_info(&self) -> NodeInfo {
+    fn create_node_info(&mut self) -> NodeInfo {
         let mut peers = smallvec![];
         for peer in self.peers.values() {
             peers.push(PeerInfo { node_id: Some(peer.node_id), addrs: peer.addrs.clone() })
@@ -492,6 +653,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             claims: self.claims.clone(),
             peer_timeout: Some(self.peer_timeout_publish),
             addrs: self.own_addresses.clone(),
+            features: self.local_features(),
         }
     }
 
@@ -810,39 +972,277 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
         Ok(())
     }
 
-    pub fn handle_interface_data(&mut self, data: &mut MsgBuffer) -> Result<(), Error> {
-        // HOT PATH
-        let (src, dst) = P::parse(data.message())?;
-        debug!("Read data from interface: src: {}, dst: {}, {} bytes", src, dst, data.len());
-        self.traffic.count_out_payload(dst, src, data.len());
+    /// Where a payload for `dst` is routed; the side effects of the previous
+    /// inline match (claim removal plus reconnect for stale entries) stay
+    /// exactly the same.
+    fn route_dest(&mut self, dst: Address) -> Result<Dest, Error> {
         match self.table.lookup(dst) {
             Some(addr) => {
                 if !self.peers.contains_key(&addr) {
                     // COLD PATH
-                    // If the peer is not actually connected, remove the entry in the table and try
-                    // to reconnect.
                     warn!("Destination for {} not found in peers: {}", dst, addr_nice(addr));
                     self.table.remove_claims(addr);
                     self.connect_sock(addr)?;
-                    return Ok(());
+                    return Ok(Dest::Stale);
                 }
                 // HOT PATH
-                // Peer found for destination
                 debug!("Found destination for {} => {}", dst, addr);
-                self.send_msg(addr, MESSAGE_TYPE_DATA, data)?;
+                Ok(Dest::Peer(addr))
             }
             None => {
                 // COLD PATH
                 if self.broadcast {
                     debug!("No destination for {} found, broadcasting", dst);
-                    self.broadcast_msg(MESSAGE_TYPE_DATA, data)?;
+                    Ok(Dest::Broadcast)
                 } else {
                     debug!("No destination for {} found, dropping", dst);
-                    self.traffic.count_dropped_payload(data.len());
+                    Ok(Dest::Drop)
                 }
             }
         }
-        Ok(())
+    }
+
+    /// Sends one ordinary packet along the computed route.
+    fn send_prepared(&mut self, data: &mut MsgBuffer, dest: &Dest) -> Result<(), Error> {
+        match dest {
+            Dest::Peer(addr) => self.send_msg(*addr, MESSAGE_TYPE_DATA, data),
+            Dest::Broadcast => self.broadcast_msg(MESSAGE_TYPE_DATA, data),
+            Dest::Stale => Ok(()),
+            Dest::Drop => {
+                self.traffic.count_dropped_payload(data.len());
+                Ok(())
+            }
+        }
+    }
+
+    pub fn handle_interface_data(&mut self, data: &mut MsgBuffer) -> Result<(), Error> {
+        // HOT PATH
+        let (src, dst) = P::parse(data.message())?;
+        debug!("Read data from interface: src: {}, dst: {}, {} bytes", src, dst, data.len());
+        self.traffic.count_out_payload(dst, src, data.len());
+        let dest = self.route_dest(dst)?;
+        self.send_prepared(data, &dest)
+    }
+
+    /// Forwards one ordinary packet of a frame-read batch: completes pending
+    /// checksums and routes as usual.
+    #[cfg(target_os = "linux")]
+    fn forward_one_plain(&mut self, data: &mut MsgBuffer, partial: Option<(u16, u16)>) {
+        // HOT PATH
+        Self::complete_checksums(data, partial);
+        if let Err(e) = self.handle_interface_data(data) {
+            error!("{}", e);
+        }
+    }
+
+    /// Forwards `run` same-route ordinary packets along `dest`.
+    #[cfg(target_os = "linux")]
+    fn forward_plain_span(&mut self, run: &mut [MsgBuffer], partials: &mut [Option<(u16, u16)>], dest: &Dest) {
+        for (data, partial) in run.iter_mut().zip(partials.iter_mut()) {
+            Self::complete_checksums(data, *partial);
+            let (src, dst) = match P::parse(data.message()) {
+                Ok(t) => t,
+                Err(e) => {
+                    error!("{}", e);
+                    continue;
+                }
+            };
+            self.traffic.count_out_payload(dst, src, data.len());
+            if let Err(e) = self.send_prepared(data, dest) {
+                error!("{}", e);
+            }
+        }
+    }
+
+    /// Sends the ordinary packets of `run` to `dests`, completing their
+    /// checksums; traffic is not counted (the caller counts once).
+    #[cfg(target_os = "linux")]
+    fn send_run_to(&mut self, run: &mut [MsgBuffer], partials: &mut [Option<(u16, u16)>], dests: &[SocketAddr]) {
+        for (data, partial) in run.iter_mut().zip(partials.iter_mut()) {
+            Self::complete_checksums(data, *partial);
+            for &addr in dests {
+                self.send_image(addr, MESSAGE_TYPE_DATA, data);
+            }
+        }
+    }
+
+    /// Forwards a read batch of ordinary packets, merging same-flow UDP runs
+    /// into one aggregate when at least one destination can take it.
+    #[cfg(target_os = "linux")]
+    fn forward_plain_run(&mut self, buffers: &mut [MsgBuffer], partials: &mut [Option<(u16, u16)>]) {
+        debug_assert_eq!(buffers.len(), partials.len());
+        let mut i = 0;
+        while i < buffers.len() {
+            let (span, dst) = {
+                let views: SmallVec<[&[u8]; 16]> = buffers[i..].iter().map(|b| b.message()).collect();
+                let span = crate::payload::udp_gso_span(&views, &partials[i..], GSO_MAX_INNER);
+                let dst = if span >= 2 { P::parse(views[0]).ok().map(|(_, dst)| dst) } else { None };
+                (span, dst)
+            };
+            if span >= 2 {
+                let dst = dst.expect("spans only hold UDP packets");
+                match self.route_dest(dst) {
+                    Ok(dest) => {
+                        let (capable, legacy) = self.partition_dests(&dest);
+                        if capable.is_empty() {
+                            self.forward_plain_span(
+                                &mut buffers[i..i + span],
+                                &mut partials[i..i + span],
+                                &dest,
+                            );
+                        } else {
+                            self.forward_merged(
+                                &mut buffers[i..i + span],
+                                &mut partials[i..i + span],
+                                &capable,
+                                &legacy,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        error!("{}", e);
+                        self.forward_plain_span(
+                            &mut buffers[i..i + span],
+                            &mut partials[i..i + span],
+                            &Dest::Drop,
+                        );
+                    }
+                }
+                i += span;
+            } else {
+                self.forward_one_plain(&mut buffers[i], partials[i]);
+                i += 1;
+            }
+        }
+    }
+
+    /// Merges a same-flow UDP run into one aggregate, sends it to the
+    /// GSO-capable destinations and the unmodified originals to the legacy
+    /// ones. A failed merge sends the originals exactly once to all
+    /// destinations.
+    #[cfg(target_os = "linux")]
+    fn forward_merged(
+        &mut self, run: &mut [MsgBuffer], partials: &mut [Option<(u16, u16)>], capable: &[SocketAddr],
+        legacy: &[SocketAddr],
+    ) {
+        let (hdr, gso_size) = match crate::payload::udp_segment(run[0].message()) {
+            Some(t) => t,
+            None => unreachable!("spans only hold UDP packets"),
+        };
+        for data in run.iter() {
+            if let Ok((src, dst)) = P::parse(data.message()) {
+                self.traffic.count_out_payload(dst, src, data.len());
+            }
+        }
+        self.gso_merge_scratch.clear();
+        self.gso_merge_scratch.clone_from(run[0].message());
+        for pkt in &run[1..] {
+            let payload = &pkt.message()[hdr..];
+            let old = self.gso_merge_scratch.len();
+            self.gso_merge_scratch.set_length(old + payload.len());
+            self.gso_merge_scratch.message_mut()[old..].copy_from_slice(payload);
+        }
+        let Some(meta) = crate::payload::seal_udp_gso(self.gso_merge_scratch.message_mut(), hdr, gso_size) else {
+            debug!("UDP merge of {} packets failed, sending originals", run.len());
+            let mut dests = capable.to_vec();
+            dests.extend_from_slice(legacy);
+            self.send_run_to(run, partials, &dests);
+            return;
+        };
+        debug!("Merged {} UDP datagrams into one {}-byte aggregate", run.len(), self.gso_merge_scratch.len());
+        if !self.gso_merge_scratch.prepend_zero(GSO_META_LEN) {
+            error!("No space for GSO metadata");
+            return;
+        }
+        meta.write(&mut self.gso_merge_scratch.message_mut()[..GSO_META_LEN]);
+        for &addr in capable {
+            self.broadcast_scratch.clear();
+            self.broadcast_scratch.clone_from(self.gso_merge_scratch.message());
+            self.encrypt_and_stage(addr, MESSAGE_TYPE_DATA_GSO);
+        }
+        self.send_run_to(run, partials, legacy);
+    }
+
+    /// Forwards one kernel GSO superframe: whole as `DATA_GSO` to capable
+    /// destinations, as bounded software-split ordinary packets to the rest.
+    /// A mixed broadcast first stages the aggregates for capable peers, then
+    /// splits once for all legacy peers, so the original stays intact while
+    /// copies are encrypted.
+    #[cfg(target_os = "linux")]
+    fn forward_gso_frame(&mut self, meta: GsoMeta, data: &mut MsgBuffer) {
+        // COLD PATH
+        let meta = match gso::check_frame(&meta, data.message(), false) {
+            Ok(meta) => meta,
+            Err(e) => {
+                debug!("Dropping kernel aggregate outside the wire subset: {}", e);
+                self.traffic.count_dropped_payload(data.len());
+                return;
+            }
+        };
+        let (src, dst) = match P::parse(data.message()) {
+            Ok(t) => t,
+            Err(e) => {
+                error!("Failed to parse GSO aggregate: {}", e);
+                self.traffic.count_dropped_payload(data.len());
+                return;
+            }
+        };
+        let nseg = meta.segments(data.len()).max(1);
+        self.traffic.count_out_payload_n(dst, src, meta.expanded_len(data.len()), nseg);
+        let dest = match self.route_dest(dst) {
+            Ok(dest) => dest,
+            Err(e) => {
+                error!("{}", e);
+                self.traffic.count_dropped_payload(data.len());
+                return;
+            }
+        };
+        let (capable, legacy) = self.partition_dests(&dest);
+        if capable.len() == 1 {
+            debug!("Forwarding GSO aggregate of {} bytes as {} segments", data.len(), nseg);
+            let addr = capable[0];
+            if let Err(e) = self.send_data_gso(addr, meta, data) {
+                error!("Failed to send GSO aggregate to {}: {}", addr_nice(addr), e);
+            }
+        } else if !capable.is_empty() {
+            for &addr in &capable {
+                let msg = &mut self.broadcast_scratch;
+                msg.clear();
+                msg.clone_from(data.message());
+                if !msg.prepend_zero(GSO_META_LEN) {
+                    error!("No space for GSO metadata");
+                    return;
+                }
+                meta.write(&mut msg.message_mut()[..GSO_META_LEN]);
+                self.encrypt_and_stage(addr, MESSAGE_TYPE_DATA_GSO);
+            }
+        }
+        if !legacy.is_empty() {
+            self.split_forward(meta, data, &legacy);
+        }
+    }
+
+    /// Splits an aggregate once and sends its segments as ordinary DATA to
+    /// every legacy destination.
+    #[cfg(target_os = "linux")]
+    fn split_forward(&mut self, meta: GsoMeta, data: &mut MsgBuffer, dests: &[SocketAddr]) {
+        let count = match self.gso_split.split(meta, data.message_mut()) {
+            Ok(count) => count,
+            Err(e) => {
+                warn!("Dropping unsplittable GSO aggregate: {}", e);
+                self.traffic.count_dropped_payload(data.len());
+                return;
+            }
+        };
+        debug!("Split {}-byte aggregate into {} segments for {} legacy peers", data.len(), count, dests.len());
+        for &addr in dests {
+            for i in 0..count {
+                let seg = self.gso_split.segment(i);
+                self.broadcast_scratch.clear();
+                self.broadcast_scratch.clone_from(seg);
+                self.encrypt_and_stage(addr, MESSAGE_TYPE_DATA);
+            }
+        }
     }
 
     fn add_new_peer(&mut self, addr: SocketAddr, info: NodeInfo) -> Result<(), Error> {
@@ -865,6 +1265,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
                     crypto: init,
                     node_id: info.node_id,
                     peer_timeout: info.peer_timeout.unwrap_or(DEFAULT_PEER_TIMEOUT),
+                    features: info.features,
                     last_seen: TS::now(),
                     timeout: TS::now() + self.config.peer_timeout as Time,
                 },
@@ -932,6 +1333,10 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             peer.last_seen = TS::now();
             peer.timeout = TS::now() + self.config.peer_timeout as Time;
             if let Some(info) = &info {
+                // A complete node info replaces the negotiated feature mask;
+                // keepalives (None) leave it alone and a peer is removed on
+                // disconnect anyway.
+                peer.features = info.features;
                 // Update peer addresses, always add seen address
                 peer.addrs.clear();
                 peer.addrs.push(addr);
@@ -971,6 +1376,64 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
         Ok(())
     }
 
+    /// Handles one encrypted DATA_GSO aggregate. The message is only accepted
+    /// over the negotiated, encrypted channel it was advertised for; the
+    /// checked parser then derives the transport layout from the packet. A
+    /// device that cannot take the aggregate gets the bounded software split;
+    /// the source is only learned after accepted delivery.
+    fn handle_gso_payload_from(&mut self, peer: SocketAddr, data: &mut MsgBuffer) -> Result<(), Error> {
+        if !self.is_gso_peer(&peer) {
+            self.traffic.count_invalid_protocol(data.len());
+            return Err(Error::Message("Unexpected DATA_GSO message"));
+        }
+        let Some(meta) = GsoMeta::read(data.message()) else {
+            self.traffic.count_invalid_protocol(data.len());
+            return Err(Error::Message("Truncated DATA_GSO message"));
+        };
+        let meta = match gso::check_frame(&meta, &data.message()[GSO_META_LEN..], true) {
+            Ok(meta) => meta,
+            Err(e) => {
+                self.traffic.count_invalid_protocol(data.len());
+                return Err(e);
+            }
+        };
+        let (src, dst) = P::parse(&data.message()[GSO_META_LEN..])?;
+        let frame_len = data.len() - GSO_META_LEN;
+        let nseg = meta.segments(frame_len).max(1);
+        self.traffic.count_in_payload_n(src, dst, meta.expanded_len(frame_len), nseg);
+        debug!("Injecting GSO aggregate: {} bytes, {} segments", frame_len, nseg);
+        data.skip(GSO_META_LEN);
+        match self.device.write_frame(data, &meta) {
+            Ok(FrameWrite::Injected) => (),
+            Ok(FrameWrite::Unsupported) => {
+                let count = match self.gso_split.split(meta, data.message_mut()) {
+                    Ok(count) => count,
+                    Err(e) => {
+                        warn!("Dropping unsplittable GSO aggregate: {}", e);
+                        self.traffic.count_dropped_payload(data.len());
+                        return Ok(());
+                    }
+                };
+                for i in 0..count {
+                    self.inject_scratch.clear();
+                    self.inject_scratch.clone_from(self.gso_split.segment(i));
+                    if let Err(e) = self.device.write(&mut self.inject_scratch) {
+                        error!("Failed to send via device: {}", e);
+                        return Err(e);
+                    }
+                }
+            }
+            Err(e) => {
+                error!("Failed to send via device: {}", e);
+                return Err(e);
+            }
+        }
+        if self.learning {
+            self.table.cache(src, peer);
+        }
+        Ok(())
+    }
+
     fn handle_message(
         &mut self, src: SocketAddr, msg_result: MessageResult<NodeInfo>, data: &mut MsgBuffer,
     ) -> Result<(), Error> {
@@ -982,6 +1445,9 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
                     MESSAGE_TYPE_DATA => {
                         // HOT PATH
                         self.handle_payload_from(src, data)?
+                    }
+                    MESSAGE_TYPE_DATA_GSO => {
+                        self.handle_gso_payload_from(src, data)?
                     }
                     MESSAGE_TYPE_NODE_INFO => {
                         // COLD PATH
@@ -1052,7 +1518,8 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             if let Some(result) = result {
                 result
             } else {
-                let mut init = self.crypto.peer_instance(self.create_node_info());
+                let node_info = self.create_node_info();
+                let mut init = self.crypto.peer_instance(node_info);
                 let msg_result = init.handle_message(data);
                 match msg_result {
                     Ok(res) => {
@@ -1164,22 +1631,73 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
     #[cfg(target_os = "linux")]
     fn handle_device_event(&mut self, buffers: &mut [MsgBuffer]) {
         // HOT PATH
-        // Drain fully instead of reading one batch per wakeup: a full batch
-        // means more data is queued - either on the device or as leftover GSO
-        // segments - and epoll being level-triggered cannot wake us again for
-        // segments that only exist in userspace. The cap bounds how long the
-        // socket side can be starved; hitting it implies a saturated device
-        // queue, so epoll will wake us again right away.
-        for _ in 0..64 {
-            let count = try_fail!(self.device.read_batch(buffers), "Failed to read from device: {}");
-            for buffer in buffers.iter_mut().take(count) {
-                if let Err(e) = self.handle_interface_data(buffer) {
-                    error!("{}", e);
+        use crate::device::FrameRead;
+        if !self.device.offload_capable() {
+            // Drain fully instead of reading one batch per wakeup: a full
+            // batch means more data is queued - either on the device or as
+            // leftover GSO segments - and epoll being level-triggered cannot
+            // wake us again for segments that only exist in userspace. The
+            // cap bounds how long the socket side can be starved; hitting it
+            // implies a saturated device queue, so epoll will wake us again
+            // right away.
+            for _ in 0..64 {
+                let count = try_fail!(self.device.read_batch(buffers), "Failed to read from device: {}");
+                for buffer in buffers.iter_mut().take(count) {
+                    if let Err(e) = self.handle_interface_data(buffer) {
+                        error!("{}", e);
+                    }
+                }
+                if count < buffers.len() {
+                    break;
                 }
             }
-            if count < buffers.len() {
+            return;
+        }
+        // Offload path: read one frame at a time so a superframe can be
+        // forwarded whole while the surrounding packets keep strict read
+        // order - ordinary packets are collected into a run and flushed
+        // before each aggregate leaves. The run keeps at most one drain of
+        // the batch buffers and the loop is bounded per wakeup.
+        let mut run = 0usize;
+        let mut superframes = 0usize;
+        let mut iterations = 0usize;
+        let mut partials = [None; 16];
+        loop {
+            iterations += 1;
+            if iterations > 64 {
                 break;
             }
+            match self.device.read_frame(&mut buffers[run]) {
+                Ok(FrameRead::Unsupported) | Ok(FrameRead::Blocked) => break,
+                Ok(FrameRead::Plain(partial)) => {
+                    partials[run] = partial;
+                    run += 1;
+                    if run == buffers.len() {
+                        self.forward_plain_run(&mut buffers[..run], &mut partials[..run]);
+                        run = 0;
+                        partials = [None; 16];
+                    }
+                }
+                Ok(FrameRead::Gso(meta)) => {
+                    if run > 0 {
+                        self.forward_plain_run(&mut buffers[..run], &mut partials[..run]);
+                        run = 0;
+                        partials = [None; 16];
+                    }
+                    self.forward_gso_frame(meta, &mut buffers[run]);
+                    superframes += 1;
+                    if superframes >= 8 {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    error!("Failed to read from device: {}", e);
+                    break;
+                }
+            }
+        }
+        if run > 0 {
+            self.forward_plain_run(&mut buffers[..run], &mut partials[..run]);
         }
     }
 
@@ -1339,6 +1857,11 @@ impl<P: Protocol> GenericCloud<MockDevice, P, MockSocket, MockTimeSource> {
 
     pub fn is_connected(&self, addr: &SocketAddr) -> bool {
         self.peers.contains_key(addr)
+    }
+
+    /// Whether DATA_GSO is negotiated and usable towards `addr`.
+    pub fn gso_ready(&mut self, addr: &SocketAddr) -> bool {
+        self.is_gso_peer(addr)
     }
 
     pub fn own_addresses(&self) -> &[SocketAddr] {

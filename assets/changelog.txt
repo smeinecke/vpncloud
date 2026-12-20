@@ -1,5 +1,10 @@
 vpncloud (2.4.2) stable; urgency=medium
 
+ * [added] Negotiated DATA_GSO payload aggregation: peers advertising the
+   new feature bit carry kernel GSO superframes and merged same-flow UDP
+   datagrams of up to 16000 bytes as one wire datagram on encrypted
+   sessions over direct UDP sockets; the --no-data-gso flag and the
+   data-gso config option opt out
  * [fixed] Exit nonzero when the websocket proxy connection is lost
    instead of stalling as a CLOSE-WAIT zombie; the websocket socket is
    nonblocking so control frames cannot stall the event loop, TCP

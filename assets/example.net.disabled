@@ -53,6 +53,9 @@ mode: normal                # Mode to run in, "normal", "hub", "switch", or "rou
 
 port-forwarding: true       # Try to map a port on the router
 
+data-gso: true              # Negotiate payload aggregation (DATA_GSO) between capable
+                            # peers on encrypted sessions over UDP [default: true]
+
 switch-timeout: 300         # Switch timeout in seconds (switch mode only)
 
 peer-timeout: 300           # Peer timeout in seconds

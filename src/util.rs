@@ -52,6 +52,27 @@ impl MsgBuffer {
         self.buffer[self.start] = byte
     }
 
+    /// Prepends `n` zero bytes to the message. Returns false without changes
+    /// when the space before the message is insufficient.
+    pub fn prepend_zero(&mut self, n: usize) -> bool {
+        if self.start < n {
+            return false;
+        }
+        self.start -= n;
+        self.buffer[self.start..self.start + n].fill(0);
+        true
+    }
+
+    /// Drops the first `n` bytes of the message. Returns false without
+    /// changes when the message is shorter.
+    pub fn skip(&mut self, n: usize) -> bool {
+        if self.len() < n {
+            return false;
+        }
+        self.start += n;
+        true
+    }
+
     pub fn take_prefix(&mut self) -> u8 {
         let byte = self.buffer[self.start];
         self.start += 1;

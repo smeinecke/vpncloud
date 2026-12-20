@@ -205,8 +205,45 @@ impl<P: Protocol> Simulator<P> {
         }
     }
 
+    /// Queues several frames and triggers a single device event so read
+    /// batching and merge logic sees them together.
+    #[cfg(target_os = "linux")]
+    pub fn put_payloads(&mut self, addr: SocketAddr, datas: Vec<Vec<u8>>) {
+        let node = self.nodes.get_mut(&addr).unwrap();
+        for data in datas {
+            node.device().put_inbound(data);
+        }
+        DebugLogger::set_node(node.get_num());
+        node.trigger_device_event();
+        DebugLogger::set_node(0);
+        let sock = node.socket();
+        while let Some((dst, data)) = sock.pop_outbound() {
+            self.messages.push_back((addr, dst, data));
+        }
+    }
+
+    /// Queues a segmented frame as the device would produce it.
+    #[cfg(target_os = "linux")]
+    pub fn put_gso_frame(&mut self, addr: SocketAddr, meta: crate::gso::GsoMeta, data: Vec<u8>) {
+        let node = self.nodes.get_mut(&addr).unwrap();
+        node.device().put_inbound_gso(meta, data);
+        DebugLogger::set_node(node.get_num());
+        node.trigger_device_event();
+        DebugLogger::set_node(0);
+        let sock = node.socket();
+        while let Some((dst, data)) = sock.pop_outbound() {
+            self.messages.push_back((addr, dst, data));
+        }
+    }
+
     pub fn pop_payload(&mut self, node: SocketAddr) -> Option<Vec<u8>> {
         self.nodes.get_mut(&node).unwrap().device().pop_outbound()
+    }
+
+    /// Pops one written frame with its segmentation metadata.
+    #[cfg(target_os = "linux")]
+    pub fn pop_outbound_frame(&mut self, node: SocketAddr) -> Option<(Option<crate::gso::GsoMeta>, Vec<u8>)> {
+        self.nodes.get_mut(&node).unwrap().device().pop_outbound_frame()
     }
 
     pub fn drop_message(&mut self) {

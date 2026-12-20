@@ -223,6 +223,17 @@ vpncloud - Peer-to-peer VPN
   otherwise exec is blocked too. If the filter breaks the daemon on an
   exotic platform, this flag turns it off.
 
+*--no-data-gso*::
+  Disable negotiated payload aggregation. By default VpnCloud advertises
+  the DATA_GSO wire feature and, when both peers support it on an
+  encrypted session over a direct UDP socket, carries kernel GSO
+  superframes and merged same-flow UDP datagrams of up to 16000 bytes as
+  one wire datagram. Aggregation requires virtio-net offload on the *tun*
+  device and IP-level fragmentation on the daemon socket; peers without
+  the feature or an encrypted session keep receiving ordinary packets.
+  This flag opts the node out entirely: it advertises no support and
+  rejects aggregate messages.
+
 *--hook <script>*::
   Call the given script on an event. If the script is in the format *event:script*,
   it will only be called for the specified event type, otherwise it will be called
@@ -406,6 +417,7 @@ detailed descriptions of the options.
 *auto-claim*:: Whether to automatically claim the device ip. See *--no-auto-claim*
 *port_forwarding*:: Whether to activate port forwardig. See *--no-port-forwarding*
 *seccomp*:: Whether to install the seccomp syscall blacklist. See *--no-seccomp*
+*data-gso*:: Whether to negotiate payload aggregation. See *--no-data-gso*
 *user*:: The name of a user to run the background process under. Same as *--user*
 *group*:: The name of a group to run the background process under. Same as *--group*
 *pid_file*:: The path of the pid file to create. Same as *--pid-file*

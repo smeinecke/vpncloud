@@ -42,6 +42,7 @@ pub struct Config {
     pub auto_claim: bool,
     pub port_forwarding: bool,
     pub seccomp: bool,
+    pub data_gso: bool,
     pub daemonize: bool,
     pub pid_file: Option<String>,
     pub stats_file: Option<String>,
@@ -81,6 +82,7 @@ impl Default for Config {
             auto_claim: true,
             port_forwarding: true,
             seccomp: true,
+            data_gso: true,
             daemonize: false,
             pid_file: None,
             stats_file: None,
@@ -172,6 +174,9 @@ impl Config {
         }
         if let Some(val) = file.seccomp {
             self.seccomp = val;
+        }
+        if let Some(val) = file.data_gso {
+            self.data_gso = val;
         }
         if let Some(val) = file.pid_file {
             self.pid_file = Some(val);
@@ -281,6 +286,9 @@ impl Config {
         if args.no_seccomp {
             self.seccomp = false;
         }
+        if args.no_data_gso {
+            self.data_gso = false;
+        }
         if args.daemon {
             self.daemonize = true;
         }
@@ -360,6 +368,7 @@ impl Config {
             pid_file: self.pid_file,
             port_forwarding: Some(self.port_forwarding),
             seccomp: Some(self.seccomp),
+            data_gso: Some(self.data_gso),
             stats_file: self.stats_file,
             statsd: Some(ConfigFileStatsd { server: self.statsd_server, prefix: self.statsd_prefix }),
             switch_timeout: Some(self.switch_timeout),
@@ -535,6 +544,11 @@ pub struct Args {
     /// Disable the seccomp syscall blacklist (Linux)
     #[arg(long)]
     pub no_seccomp: bool,
+
+    /// Disable aggregation of TCP/UDP traffic into single encrypted messages
+    /// (Linux TUN with offload only)
+    #[arg(long)]
+    pub no_data_gso: bool,
 
     /// Run the process in the background
     #[arg(long)]
@@ -713,6 +727,7 @@ pub struct ConfigFile {
     pub auto_claim: Option<bool>,
     pub port_forwarding: Option<bool>,
     pub seccomp: Option<bool>,
+    pub data_gso: Option<bool>,
     pub pid_file: Option<String>,
     pub stats_file: Option<String>,
     pub statsd: Option<ConfigFileStatsd>,
@@ -790,6 +805,7 @@ statsd:
             auto_claim: None,
             port_forwarding: Some(true),
             seccomp: None,
+            data_gso: None,
             user: Some("nobody".to_string()),
             group: Some("nogroup".to_string()),
             pid_file: Some("/run/vpncloud.run".to_string()),
@@ -880,6 +896,7 @@ fn config_merge() {
         auto_claim: Some(true),
         port_forwarding: Some(true),
         seccomp: None,
+        data_gso: None,
         user: Some("nobody".to_string()),
         group: Some("nogroup".to_string()),
         pid_file: Some("/run/vpncloud.run".to_string()),
@@ -990,6 +1007,7 @@ fn config_merge() {
             stats_file: Some("/var/log/vpncloud-mynet.stats".to_string()),
             statsd_server: Some("example.com:2345".to_string()),
             statsd_prefix: Some("prefix2".to_string()),
+            data_gso: true,
             daemonize: true,
             hook: None,
             hooks: HashMap::new()

@@ -126,6 +126,17 @@ pub trait Socket: AsRawFd + Sized {
     fn send(&mut self, data: &[u8], addr: SocketAddr) -> Result<usize, io::Error>;
     fn address(&self) -> Result<SocketAddr, io::Error>;
     fn create_port_forwarding(&self) -> Option<PortForwarding>;
+    /// Whether this socket is a direct UDP socket whose datagrams can carry
+    /// aggregated payloads; other transports decline by default.
+    fn supports_data_gso(&self) -> bool {
+        false
+    }
+    /// Allows IP-level fragmentation of oversized datagrams so aggregates can
+    /// leave even though they exceed the path MTU. Called once during setup
+    /// when aggregation is possible; failures disable the feature.
+    fn enable_fragmentation(&mut self) -> Result<(), io::Error> {
+        Ok(())
+    }
     /// Returns the latched terminal error of a connection-oriented socket, if
     /// the underlay connection has permanently failed. Datagram sockets always
     /// return `None`: their errors are per-operation and transient.
@@ -300,6 +311,74 @@ impl Socket for UdpSocket {
     fn create_port_forwarding(&self) -> Option<PortForwarding> {
         PortForwarding::new(self.address().ok()?.port())
     }
+
+    fn supports_data_gso(&self) -> bool {
+        true
+    }
+
+    /// Sets IP_MTU_DISCOVER and IPV6_MTU_DISCOVER to "don't PMTUD" so a
+    /// datagram larger than the path MTU leaves as fragments instead of
+    /// failing with EMSGSIZE. Both options are set because the daemon socket
+    /// is a mapped IPv6 socket serving both families; previous values are
+    /// restored when the second option fails.
+    fn enable_fragmentation(&mut self) -> Result<(), io::Error> {
+        set_ip_mtu_discover_dont(self.as_raw_fd())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_ip_mtu_discover_dont(fd: RawFd) -> io::Result<()> {
+    const OPTS: [(libc::c_int, libc::c_int); 2] =
+        [(libc::IPPROTO_IP, libc::IP_MTU_DISCOVER), (libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER)];
+    let mut prev = [0 as libc::c_int; OPTS.len()];
+    for (i, (level, name)) in OPTS.iter().enumerate() {
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                fd,
+                *level,
+                *name,
+                &mut prev[i] as *mut libc::c_int as *mut libc::c_void,
+                &mut len,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let dont = libc::IP_PMTUDISC_DONT as libc::c_int;
+    for (i, (level, name)) in OPTS.iter().enumerate() {
+        if unsafe {
+            libc::setsockopt(
+                fd,
+                *level,
+                *name,
+                &dont as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        } != 0
+        {
+            let err = io::Error::last_os_error();
+            for (level, name, val) in OPTS[..i].iter().zip(prev.iter()).map(|((l, n), v)| (*l, *n, *v)) {
+                unsafe {
+                    libc::setsockopt(
+                        fd,
+                        level,
+                        name,
+                        &val as *const libc::c_int as *const libc::c_void,
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    )
+                };
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_ip_mtu_discover_dont(_fd: RawFd) -> io::Result<()> {
+    Ok(())
 }
 
 thread_local! {
@@ -312,6 +391,7 @@ pub struct MockSocket {
     address: SocketAddr,
     outbound: VecDeque<(SocketAddr, Vec<u8>)>,
     inbound: VecDeque<(SocketAddr, Vec<u8>)>,
+    gso_capable: bool,
 }
 
 impl MockSocket {
@@ -322,7 +402,13 @@ impl MockSocket {
             address,
             outbound: VecDeque::with_capacity(10),
             inbound: VecDeque::with_capacity(10),
+            gso_capable: true,
         }
+    }
+
+    /// Whether the socket reports itself as a GSO-capable UDP transport.
+    pub fn set_gso_capable(&mut self, capable: bool) {
+        self.gso_capable = capable;
     }
 
     pub fn set_nat(nat: bool) {
@@ -415,6 +501,10 @@ impl Socket for MockSocket {
 
     fn create_port_forwarding(&self) -> Option<PortForwarding> {
         None
+    }
+
+    fn supports_data_gso(&self) -> bool {
+        self.gso_capable
     }
 }
 

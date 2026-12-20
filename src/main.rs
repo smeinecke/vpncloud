@@ -21,6 +21,7 @@ pub mod config;
 pub mod crypto;
 pub mod device;
 pub mod error;
+pub mod gso;
 #[cfg(feature = "installer")]
 pub mod installer;
 pub mod messages;

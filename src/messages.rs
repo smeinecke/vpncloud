@@ -18,7 +18,12 @@ use std::{
 pub const MESSAGE_TYPE_DATA: u8 = 0;
 pub const MESSAGE_TYPE_NODE_INFO: u8 = 1;
 pub const MESSAGE_TYPE_KEEPALIVE: u8 = 2;
+// 3 is unassigned
+pub const MESSAGE_TYPE_DATA_GSO: u8 = 4;
 pub const MESSAGE_TYPE_CLOSE: u8 = 0xff;
+
+/// Negotiated optional wire features (NodeInfo part 6, network order).
+pub const FEATURE_DATA_GSO: u16 = 0x0001;
 
 pub type AddrList = SmallVec<[SocketAddr; 4]>;
 pub type PeerList = SmallVec<[PeerInfo; 16]>;
@@ -36,6 +41,7 @@ pub struct NodeInfo {
     pub claims: RangeList,
     pub peer_timeout: Option<u16>,
     pub addrs: AddrList,
+    pub features: u16,
 }
 
 impl NodeInfo {
@@ -45,6 +51,7 @@ impl NodeInfo {
     const PART_PEERS: u8 = 1;
     const PART_PEER_TIMEOUT: u8 = 3;
     const PART_ADDRS: u8 = 5;
+    const PART_FEATURES: u8 = 6;
 
     fn read_addr_list<R: Read>(r: &mut Take<R>) -> Result<AddrList, io::Error> {
         let flags = r.read_u8()?;
@@ -103,6 +110,7 @@ impl NodeInfo {
         let mut peer_timeout = None;
         let mut node_id = None;
         let mut addrs = smallvec![];
+        let mut features = None;
         loop {
             let part = r.read_u8().map_err(|_| Error::Message("Truncated message"))?;
             if part == Self::PART_END {
@@ -127,6 +135,12 @@ impl NodeInfo {
                 Self::PART_ADDRS => {
                     addrs = Self::read_addr_list(&mut rp).map_err(|_| Error::Message("Truncated message"))?;
                 }
+                Self::PART_FEATURES => {
+                    if features.is_some() || part_len != 2 {
+                        return Err(Error::Message("Invalid features part"));
+                    }
+                    features = Some(rp.read_u16::<NetworkEndian>().map_err(|_| Error::Message("Truncated message"))?);
+                }
                 _ => {
                     let mut data = vec![0; part_len];
                     rp.read_exact(&mut data).map_err(|_| Error::Message("Truncated message"))?;
@@ -140,7 +154,7 @@ impl NodeInfo {
             Some(node_id) => node_id,
             None => return Err(Error::Message("Payload without node_id")),
         };
-        Ok(Self { node_id, peers, claims, peer_timeout, addrs })
+        Ok(Self { node_id, peers, claims, peer_timeout, addrs, features: features.unwrap_or(0) })
     }
 
     pub fn decode<R: Read>(r: R) -> Result<Self, Error> {
@@ -244,6 +258,11 @@ impl NodeInfo {
                 })?
             }
             Self::encode_part(&mut cursor, Self::PART_ADDRS, |cursor| self.encode_addrs_part(cursor))?;
+            if self.features != 0 {
+                Self::encode_part(&mut cursor, Self::PART_FEATURES, |cursor| {
+                    cursor.write_u16::<NetworkEndian>(self.features)
+                })?
+            }
             cursor.write_u8(Self::PART_END)?;
             len = cursor.position() as usize;
         }
@@ -274,6 +293,7 @@ fn decode_truncated_and_mutated_never_panics() {
         claims: smallvec!["10.0.0.0/8".parse().unwrap()],
         peer_timeout: Some(300),
         addrs: smallvec![],
+        features: 0,
     };
     let mut buffer = MsgBuffer::new(100);
     info.write_to(&mut buffer).unwrap();
@@ -306,4 +326,46 @@ fn decode_padded_parts() {
     let info = NodeInfo::decode(Cursor::new(&data)).unwrap();
     assert_eq!(Some(300), info.peer_timeout);
     assert_eq!(node_id, info.node_id);
+}
+
+#[test]
+fn features_part_roundtrip_and_rejects_duplicates() {
+    let info = NodeInfo {
+        node_id: [3; NODE_ID_BYTES],
+        peers: smallvec![],
+        claims: smallvec![],
+        peer_timeout: Some(300),
+        addrs: smallvec![],
+        features: FEATURE_DATA_GSO,
+    };
+    let mut buffer = MsgBuffer::new(100);
+    info.write_to(&mut buffer).unwrap();
+    let decoded = NodeInfo::decode(&mut &buffer.message()[..]).unwrap();
+    assert_eq!(FEATURE_DATA_GSO, decoded.features);
+
+    // features == 0 is not encoded at all
+    let plain = NodeInfo { features: 0, ..info };
+    let mut buffer = MsgBuffer::new(100);
+    plain.write_to(&mut buffer).unwrap();
+    assert!(!buffer.message().windows(3).any(|w| w == [NodeInfo::PART_FEATURES, 0, 2]));
+    let decoded = NodeInfo::decode(&mut &buffer.message()[..]).unwrap();
+    assert_eq!(0, decoded.features);
+
+    // a second features part is rejected
+    let mut data = vec![NodeInfo::PART_FEATURES];
+    data.write_u16::<NetworkEndian>(2).unwrap();
+    data.write_u16::<NetworkEndian>(FEATURE_DATA_GSO).unwrap();
+    data.push(NodeInfo::PART_FEATURES);
+    data.write_u16::<NetworkEndian>(2).unwrap();
+    data.write_u16::<NetworkEndian>(0).unwrap();
+    data.push(NodeInfo::PART_END);
+    assert!(NodeInfo::decode(Cursor::new(&data)).is_err());
+
+    // a features part with the wrong size is rejected
+    let mut data = vec![NodeInfo::PART_FEATURES];
+    data.write_u16::<NetworkEndian>(3).unwrap();
+    data.write_u16::<NetworkEndian>(FEATURE_DATA_GSO).unwrap();
+    data.push(0);
+    data.push(NodeInfo::PART_END);
+    assert!(NodeInfo::decode(Cursor::new(&data)).is_err());
 }

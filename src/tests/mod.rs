@@ -7,3 +7,5 @@ mod hostile;
 mod nat;
 mod payload;
 mod peers;
+#[cfg(target_os = "linux")]
+mod gso;

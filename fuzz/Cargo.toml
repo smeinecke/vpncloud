@@ -56,3 +56,9 @@ name = "config"
 path = "fuzz_targets/config.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "gso"
+path = "fuzz_targets/gso.rs"
+test = false
+doc = false

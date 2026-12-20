@@ -54,6 +54,19 @@ impl TrafficEntry {
         self.in_bytes += bytes as u64;
     }
 
+    /// Counts the `packets` logical packets of one aggregated frame.
+    #[inline]
+    fn count_out_n(&mut self, bytes: usize, packets: usize) {
+        self.out_packets += packets;
+        self.out_bytes += bytes as u64;
+    }
+
+    #[inline]
+    fn count_in_n(&mut self, bytes: usize, packets: usize) {
+        self.in_packets += packets;
+        self.in_bytes += bytes as u64;
+    }
+
     fn period(&mut self) {
         self.out_bytes_total += self.out_bytes;
         self.out_packets_total += self.out_packets;
@@ -101,6 +114,18 @@ impl TrafficStats {
     pub fn count_in_payload(&mut self, remote: Address, local: Address, bytes: usize) {
         // HOT PATH
         self.payload.entry((remote, local)).or_default().count_in(bytes);
+    }
+
+    /// Counts one aggregated frame of `packets` logical packets occupying
+    /// `bytes` on the inner network.
+    #[inline]
+    pub fn count_out_payload_n(&mut self, remote: Address, local: Address, bytes: usize, packets: usize) {
+        self.payload.entry((remote, local)).or_default().count_out_n(bytes, packets);
+    }
+
+    #[inline]
+    pub fn count_in_payload_n(&mut self, remote: Address, local: Address, bytes: usize, packets: usize) {
+        self.payload.entry((remote, local)).or_default().count_in_n(bytes, packets);
     }
 
     pub fn count_invalid_protocol(&mut self, bytes: usize) {

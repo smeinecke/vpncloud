@@ -15,19 +15,17 @@ use std::{
     str::FromStr
 };
 
-use crate::{crypto, error::Error, util::MsgBuffer};
+use crate::{
+    crypto,
+    error::Error,
+    gso::{GsoMeta, GSO_MAX_INNER, GSO_SPLIT_BUF_SIZE, GSO_SPLIT_BUFS},
+    util::MsgBuffer,
+};
 
 static TUNSETIFF: libc::c_ulong = 1074025674;
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 static TUNSETOFFLOAD: libc::c_ulong = 0x4004_54d0;
 
-/// Maximum segments a single GSO superframe is split into.
-#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-const OFFLOAD_SPLIT_BUFS: usize = 128;
-/// Size of each split scratch buffer. Segments larger than this (jumbo GRO)
-/// cause the whole superframe to be dropped.
-#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-const OFFLOAD_SPLIT_BUF_SIZE: usize = 16 * 1024;
 /// virtio-net GSO type for unsegmented frames.
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
@@ -163,7 +161,53 @@ pub trait Device: AsRawFd {
         }
     }
 
+    /// Whether this device reports virtio GSO superframes and accepts them for
+    /// writes; only a TUN with negotiated offload does. Defaults decline.
+    fn offload_capable(&self) -> bool {
+        false
+    }
+
+    /// Requests the given kernel GSO size limits (best effort). Devices that
+    /// cannot be queried or configured keep their current values.
+    fn request_gso_limit(&mut self, _limit: usize) {}
+
+    /// Reads one frame with optional segmentation metadata. Devices without
+    /// offload return `Unsupported`; the caller then uses `read_batch`.
+    fn read_frame(&mut self, _buffer: &mut MsgBuffer) -> Result<FrameRead, Error> {
+        Ok(FrameRead::Unsupported)
+    }
+
+    /// Writes one frame with its segmentation metadata. Returns `Unsupported`
+    /// when the device cannot take the aggregate; the caller must split and
+    /// use `write`.
+    fn write_frame(&mut self, _buffer: &mut MsgBuffer, _meta: &GsoMeta) -> Result<FrameWrite, Error> {
+        Ok(FrameWrite::Unsupported)
+    }
+
     fn get_ip(&self) -> Result<Ipv4Addr, Error>;
+}
+
+/// Result of reading one frame with segmentation metadata.
+#[derive(Debug)]
+pub enum FrameRead {
+    /// This device never produces segmented frames; use `read_batch`.
+    Unsupported,
+    /// No frame is available right now.
+    Blocked,
+    /// One ordinary packet; `Some` carries the `NEEDS_CSUM` offsets when the
+    /// checksum still has to be completed (`csum_start`, `csum_offset`).
+    Plain(Option<(u16, u16)>),
+    /// One segmented frame with normalized wire metadata.
+    Gso(GsoMeta),
+}
+
+/// Result of writing one frame with segmentation metadata.
+#[derive(Debug, PartialEq)]
+pub enum FrameWrite {
+    /// The device accepted the aggregate.
+    Injected,
+    /// The device cannot take the aggregate; split and use `write`.
+    Unsupported,
 }
 
 /// Represents a tun/tap device
@@ -173,17 +217,24 @@ struct OffloadState {
     batch: Vec<Vec<u8>>,
     /// Segment lengths produced by the split.
     sizes: Vec<usize>,
-    /// Segments that did not fit into the caller's batch and are delivered later.
-    pending: VecDeque<Box<[u8]>>,
+    /// Index range `next..end` of undelivered split segments; drained before
+    /// another frame is read, so both `read_frame` and `read_batch` reuse the
+    /// slots without heap copies.
+    next: usize,
+    end: usize,
+    /// Whether TUN_F_USO4/6 were negotiated on top of the TCP offloads.
+    uso: bool,
 }
 
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 impl OffloadState {
-    fn new() -> Self {
+    fn new(uso: bool) -> Self {
         Self {
-            batch: vec![vec![0u8; OFFLOAD_SPLIT_BUF_SIZE]; OFFLOAD_SPLIT_BUFS],
-            sizes: vec![0usize; OFFLOAD_SPLIT_BUFS],
-            pending: VecDeque::new()
+            batch: vec![vec![0u8; GSO_SPLIT_BUF_SIZE]; GSO_SPLIT_BUFS],
+            sizes: vec![0usize; GSO_SPLIT_BUFS],
+            next: 0,
+            end: 0,
+            uso,
         }
     }
 }
@@ -292,7 +343,7 @@ impl TunTapDevice {
                 let udp_offloads = tcp_offloads | libc::TUN_F_USO4 | libc::TUN_F_USO6;
                 let udp_gso = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETOFFLOAD, udp_offloads as libc::c_uint) == 0 };
                 info!("Enabled virtio-net offload on {} (UDP GSO: {})", ifname, udp_gso);
-                offload_state = Some(OffloadState::new());
+                offload_state = Some(OffloadState::new(udp_gso));
             } else {
                 let (fd2, ifname2, _) = Self::open_and_attach(path, &ifname, type_, false)?;
                 fd = fd2;
@@ -477,12 +528,18 @@ impl Device for TunTapDevice {
         }
         let state = self.offload_state.as_mut().unwrap();
         while n < buffers.len() {
-            if let Some(seg) = state.pending.pop_front() {
+            // Drain leftover split segments before reading another superframe
+            // so the scratch slots can be reused.
+            if state.next < state.end {
+                let i = state.next;
+                state.next += 1;
                 buffers[n].clear();
-                buffers[n].clone_from(&seg);
+                buffers[n].clone_from(&state.batch[i][..state.sizes[i]]);
                 n += 1;
                 continue;
             }
+            state.next = 0;
+            state.end = 0;
             // Read one virtio-net superframe: the header lands in `hdr_buf`,
             // the frame lands directly in the caller's buffer.
             buffers[n].clear();
@@ -538,8 +595,8 @@ impl Device for TunTapDevice {
                 n += 1;
                 continue;
             }
-            // GSO superframe: split into the scratch buffers, then distribute
-            // the segments over the remaining caller buffers and the queue.
+            // GSO superframe: split into the scratch buffers and publish the
+            // index range; the loop above hands the segments out.
             let segments = {
                 let frame = &mut buffers[n].buffer()[..frame_len];
                 tun_rs::DeviceImpl::handle_virtio_read(hdr, frame, &mut state.batch, &mut state.sizes, 0)
@@ -548,21 +605,192 @@ impl Device for TunTapDevice {
                 Ok(count) => {
                     debug!("Split GSO superframe of {} bytes into {} segments", frame_len, count);
                     for i in 0..count {
-                        let seg = &mut state.batch[i][..state.sizes[i]];
-                        crate::payload::fix_ipv4_checksums(seg);
-                        if n < buffers.len() {
-                            buffers[n].clear();
-                            buffers[n].clone_from(seg);
-                            n += 1;
-                        } else {
-                            state.pending.push_back(seg.to_vec().into_boxed_slice());
-                        }
+                        crate::payload::fix_ipv4_checksums(&mut state.batch[i][..state.sizes[i]]);
                     }
+                    state.next = 0;
+                    state.end = count;
                 }
                 Err(e) => warn!("Dropping unsplittable GSO superframe: {}", e),
             }
         }
         Ok(n)
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    fn offload_capable(&self) -> bool {
+        self.offload_state.is_some()
+    }
+
+    /// Reads one frame with its virtio-net metadata: `Plain` for ordinary
+    /// packets (with NEEDS_CSUM offsets when checksum completion is pending)
+    /// and `Gso` for superframes inside the negotiated wire subset. All other
+    /// superframes are split on the spot; their segments drain through the
+    /// shared index range before the next read.
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    fn read_frame(&mut self, buffer: &mut MsgBuffer) -> Result<FrameRead, Error> {
+        // HOT PATH
+        let Some(state) = self.offload_state.as_mut() else { return Ok(FrameRead::Unsupported) };
+        loop {
+            if state.next < state.end {
+                let i = state.next;
+                state.next += 1;
+                buffer.clear();
+                buffer.clone_from(&state.batch[i][..state.sizes[i]]);
+                return Ok(FrameRead::Plain(None));
+            }
+            state.next = 0;
+            state.end = 0;
+            buffer.clear();
+            let mut hdr_buf = [0u8; tun_rs::VIRTIO_NET_HDR_LEN];
+            let (read, capacity) = {
+                let frame_buf = buffer.buffer();
+                let capacity = tun_rs::VIRTIO_NET_HDR_LEN + frame_buf.len();
+                let iov = [
+                    libc::iovec { iov_base: hdr_buf.as_mut_ptr().cast(), iov_len: hdr_buf.len() },
+                    libc::iovec { iov_base: frame_buf.as_mut_ptr().cast(), iov_len: frame_buf.len() },
+                ];
+                (unsafe { libc::readv(self.fd.as_raw_fd(), iov.as_ptr(), iov.len() as libc::c_int) }, capacity)
+            };
+            if read < 0 {
+                let e = IoError::last_os_error();
+                return match e.kind() {
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => Ok(FrameRead::Blocked),
+                    _ => Err(Error::DeviceIo("Read error", e)),
+                };
+            }
+            let read = read as usize;
+            if read <= tun_rs::VIRTIO_NET_HDR_LEN {
+                warn!("Ignoring short virtio-net frame of {} bytes", read);
+                continue;
+            }
+            if read == capacity {
+                // Same silent-truncation ambiguity as read_batch.
+                warn!("Dropping possibly truncated virtio-net frame filling the read buffer");
+                continue;
+            }
+            let frame_len = read - tun_rs::VIRTIO_NET_HDR_LEN;
+            let hdr = match tun_rs::VirtioNetHdr::decode(&hdr_buf) {
+                Ok(hdr) => hdr,
+                Err(e) => {
+                    warn!("Ignoring undecodable virtio-net header: {}", e);
+                    continue;
+                }
+            };
+            let meta = GsoMeta::from_virtio(hdr);
+            if !meta.segmented() {
+                let partial = if hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0 {
+                    Some((hdr.csum_start, hdr.csum_offset))
+                } else {
+                    None
+                };
+                buffer.set_length(frame_len);
+                return Ok(FrameRead::Plain(partial));
+            }
+            if frame_len <= GSO_MAX_INNER {
+                match crate::gso::check_frame(&meta, &buffer.buffer()[..frame_len], false) {
+                    Ok(meta) => {
+                        buffer.set_length(frame_len);
+                        return Ok(FrameRead::Gso(meta));
+                    }
+                    Err(e) => debug!("Kernel GSO frame failed the wire checks, splitting instead: {}", e),
+                }
+            }
+            let segments = {
+                let frame = &mut buffer.buffer()[..frame_len];
+                tun_rs::DeviceImpl::handle_virtio_read(hdr, frame, &mut state.batch, &mut state.sizes, 0)
+            };
+            match segments {
+                Ok(count) if count > 0 => {
+                    debug!("Split GSO superframe of {} bytes into {} segments", frame_len, count);
+                    for i in 0..count {
+                        crate::payload::fix_ipv4_checksums(&mut state.batch[i][..state.sizes[i]]);
+                    }
+                    state.next = 0;
+                    state.end = count;
+                }
+                Ok(_) | Err(_) => {
+                    warn!("Dropping unsplittable GSO superframe of {} bytes", frame_len);
+                }
+            }
+        }
+    }
+
+    /// Injects one frame with virtio-net GSO metadata via `writev`; the
+    /// metadata and frame are written directly without copying. A queue-full
+    /// `WouldBlock` is a tail-drop like `write`; an `EINVAL` rejection of the
+    /// offload type reports `Unsupported` so the caller can split and retry.
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    fn write_frame(&mut self, buffer: &mut MsgBuffer, meta: &GsoMeta) -> Result<FrameWrite, Error> {
+        let Some(state) = &self.offload_state else { return Ok(FrameWrite::Unsupported) };
+        // UDP_L4 frames additionally need TUN_F_USO4/6 negotiated; the caller
+        // splits and retries on Unsupported.
+        if meta.gso_type & !crate::gso::GSO_ECN == crate::gso::GSO_UDP_L4 && !state.uso {
+            return Ok(FrameWrite::Unsupported);
+        }
+        let mut hdr_buf = [0u8; tun_rs::VIRTIO_NET_HDR_LEN];
+        meta.encode_virtio(&mut hdr_buf);
+        let msg = buffer.message();
+        let iov = [
+            libc::iovec { iov_base: hdr_buf.as_ptr() as *mut libc::c_void, iov_len: hdr_buf.len() },
+            libc::iovec { iov_base: msg.as_ptr() as *mut libc::c_void, iov_len: msg.len() },
+        ];
+        match unsafe { libc::writev(self.fd.as_raw_fd(), iov.as_ptr(), iov.len() as libc::c_int) } {
+            -1 => {
+                let e = IoError::last_os_error();
+                match e.kind() {
+                    io::ErrorKind::WouldBlock => {
+                        debug!("Dropping packet, device queue is full");
+                        Ok(FrameWrite::Injected)
+                    }
+                    // The kernel rejects an unsupported offload type before
+                    // consuming data; the caller splits and retries.
+                    io::ErrorKind::InvalidInput => Ok(FrameWrite::Unsupported),
+                    _ => Err(Error::DeviceIo("Write error", e)),
+                }
+            }
+            w if w as usize != msg.len() + hdr_buf.len() => Err(Error::DeviceIo(
+                "Write error",
+                IoError::new(io::ErrorKind::WriteZero, "short write to device"),
+            )),
+            _ => Ok(FrameWrite::Injected),
+        }
+    }
+
+    /// Requests `gso_max_size`/`gso_ipv4_max_size` on the TUN so the kernel
+    /// can produce aggregates up to `limit` bytes. Stricter existing values
+    /// are kept; the effective values are verified after setup. Persisted
+    /// settings on pre-existing TUN devices remain.
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    fn request_gso_limit(&mut self, limit: usize) {
+        if self.type_ != Type::Tun || self.offload_state.is_none() {
+            return;
+        }
+        for key in ["gso_max_size", "gso_ipv4_max_size"] {
+            match read_gso_limit(&self.ifname, key) {
+                Some(current) if current <= limit => continue,
+                _ => (),
+            }
+            // gso_ipv4_max_size is clamped by gso_max_size
+            let target = if key == "gso_ipv4_max_size" {
+                read_gso_limit(&self.ifname, "gso_max_size").map_or(limit, |max| limit.min(max))
+            } else {
+                limit
+            };
+            match std::process::Command::new("ip")
+                .args(["link", "set", "dev", &self.ifname, key, &target.to_string()])
+                .status()
+            {
+                Ok(s) if s.success() => match read_gso_limit(&self.ifname, key) {
+                    Some(v) if v == target => info!("Set {}={} on {}", key, target, self.ifname),
+                    Some(v) => warn!("Could not set {} on {} to {} (effective {})", key, self.ifname, target, v),
+                    None => {
+                        info!("Requested {}={} on {}; the effective value could not be verified", key, target, self.ifname)
+                    }
+                },
+                Ok(s) => warn!("Could not set {} on {} to {} (ip exited with {})", key, self.ifname, target, s),
+                Err(e) => warn!("Could not set {} on {} to {} ({})", key, self.ifname, target, e),
+            }
+        }
     }
 
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
@@ -622,9 +850,33 @@ impl AsRawFd for TunTapDevice {
     }
 }
 
+/// Reads a `gso_*_max_size` value reported by `ip -d link show`.
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+fn read_gso_limit(ifname: &str, key: &str) -> Option<usize> {
+    let out = std::process::Command::new("ip").args(["-d", "link", "show", "dev", ifname]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parts = text.split_whitespace();
+    while let Some(tok) = parts.next() {
+        if tok == key {
+            return parts.next().and_then(|v| v.parse().ok());
+        }
+    }
+    None
+}
+
+enum MockFrame {
+    Plain(Vec<u8>),
+    Gso(GsoMeta, Vec<u8>),
+}
+
 pub struct MockDevice {
-    inbound: VecDeque<Vec<u8>>,
-    outbound: VecDeque<Vec<u8>>,
+    inbound: VecDeque<MockFrame>,
+    outbound: VecDeque<(Option<GsoMeta>, Vec<u8>)>,
+    offload: bool,
+    inject_ok: bool,
 }
 
 impl MockDevice {
@@ -633,11 +885,33 @@ impl MockDevice {
     }
 
     pub fn put_inbound(&mut self, data: Vec<u8>) {
-        self.inbound.push_back(data)
+        self.inbound.push_back(MockFrame::Plain(data))
+    }
+
+    /// Queues a segmented frame; delivered via `read_frame` when offload is
+    /// enabled.
+    pub fn put_inbound_gso(&mut self, meta: GsoMeta, data: Vec<u8>) {
+        self.inbound.push_back(MockFrame::Gso(meta, data))
     }
 
     pub fn pop_outbound(&mut self) -> Option<Vec<u8>> {
+        self.outbound.pop_front().map(|(_, data)| data)
+    }
+
+    /// Pops one written frame with its segmentation metadata (`None` for
+    /// ordinary packets).
+    pub fn pop_outbound_frame(&mut self) -> Option<(Option<GsoMeta>, Vec<u8>)> {
         self.outbound.pop_front()
+    }
+
+    /// Whether the device reports and accepts GSO superframes.
+    pub fn set_offload(&mut self, enabled: bool) {
+        self.offload = enabled;
+    }
+
+    /// Whether `write_frame` injects aggregates or reports `Unsupported`.
+    pub fn set_inject(&mut self, enabled: bool) {
+        self.inject_ok = enabled;
     }
 
     pub fn has_inbound(&self) -> bool {
@@ -655,7 +929,10 @@ impl Device for MockDevice {
     }
 
     fn read(&mut self, buffer: &mut MsgBuffer) -> Result<(), Error> {
-        if let Some(data) = self.inbound.pop_front() {
+        if let Some(frame) = self.inbound.pop_front() {
+            let data = match frame {
+                MockFrame::Plain(data) | MockFrame::Gso(_, data) => data,
+            };
             buffer.clear();
             buffer.set_length(data.len());
             buffer.message_mut().copy_from_slice(&data);
@@ -666,8 +943,41 @@ impl Device for MockDevice {
     }
 
     fn write(&mut self, buffer: &mut MsgBuffer) -> Result<(), Error> {
-        self.outbound.push_back(buffer.message().into());
+        self.outbound.push_back((None, buffer.message().into()));
         Ok(())
+    }
+
+    fn offload_capable(&self) -> bool {
+        self.offload
+    }
+
+    fn read_frame(&mut self, buffer: &mut MsgBuffer) -> Result<FrameRead, Error> {
+        if !self.offload {
+            return Ok(FrameRead::Unsupported);
+        }
+        match self.inbound.pop_front() {
+            Some(MockFrame::Plain(data)) => {
+                buffer.clear();
+                buffer.set_length(data.len());
+                buffer.message_mut().copy_from_slice(&data);
+                Ok(FrameRead::Plain(None))
+            }
+            Some(MockFrame::Gso(meta, data)) => {
+                buffer.clear();
+                buffer.set_length(data.len());
+                buffer.message_mut().copy_from_slice(&data);
+                Ok(FrameRead::Gso(meta))
+            }
+            None => Ok(FrameRead::Blocked),
+        }
+    }
+
+    fn write_frame(&mut self, buffer: &mut MsgBuffer, meta: &GsoMeta) -> Result<FrameWrite, Error> {
+        if !self.offload || !self.inject_ok {
+            return Ok(FrameWrite::Unsupported);
+        }
+        self.outbound.push_back((Some(*meta), buffer.message().into()));
+        Ok(FrameWrite::Injected)
     }
 
     fn get_ip(&self) -> Result<Ipv4Addr, Error> {
@@ -677,7 +987,12 @@ impl Device for MockDevice {
 
 impl Default for MockDevice {
     fn default() -> Self {
-        Self { outbound: VecDeque::with_capacity(10), inbound: VecDeque::with_capacity(10) }
+        Self {
+            outbound: VecDeque::with_capacity(10),
+            inbound: VecDeque::with_capacity(10),
+            offload: false,
+            inject_ok: false,
+        }
     }
 }
 

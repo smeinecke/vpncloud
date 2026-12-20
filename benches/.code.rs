@@ -5,6 +5,9 @@ mod util {
 mod error {
     include!("../src/error.rs");
 }
+mod gso {
+    include!("../src/gso.rs");
+}
 mod payload {
     include!("../src/payload.rs");
 }

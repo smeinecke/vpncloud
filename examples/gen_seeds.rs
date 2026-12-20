@@ -10,7 +10,8 @@ use ring::{
 use smallvec::smallvec;
 use vpncloud::{
     crypto::{core::CryptoCore, init::InitState, Algorithms, Payload},
-    messages::NodeInfo,
+    gso::{GsoMeta, GSO_TCPV4, VIRTIO_F_NEEDS_CSUM},
+    messages::{NodeInfo, FEATURE_DATA_GSO},
     types::Range,
     util::MsgBuffer,
 };
@@ -25,6 +26,7 @@ fn mk_info() -> NodeInfo {
         ],
         peer_timeout: Some(300),
         addrs: smallvec!["1.2.3.4:3210".parse().unwrap()],
+        features: 0,
     }
 }
 
@@ -75,4 +77,44 @@ fn main() {
     let mut msg = MsgBuffer::new(100);
     mk_info().write_to(&mut msg).unwrap();
     fs::write(format!("{}/node_info", out_dir), msg.message()).unwrap();
+
+    // NodeInfo advertising the DATA_GSO feature (part 6)
+    let mut msg = MsgBuffer::new(100);
+    NodeInfo { features: FEATURE_DATA_GSO, ..mk_info() }.write_to(&mut msg).unwrap();
+    fs::write(format!("{}/node_info_features", out_dir), msg.message()).unwrap();
+
+    // DATA_GSO wire payload: metadata prefix + a TCPv4 superframe of two
+    // 500-byte segments carrying a valid NEEDS_CSUM pseudo-header seed.
+    let gso_size = 500usize;
+    let frame_len = 40 + 2 * gso_size;
+    let mut frame = vec![0u8; frame_len];
+    frame[0] = 0x45;
+    frame[2..4].copy_from_slice(&(frame_len as u16).to_be_bytes());
+    frame[6] = 0x40; // DF
+    frame[8] = 64;
+    frame[9] = 6;
+    frame[12..16].copy_from_slice(&[10, 0, 0, 1]);
+    frame[16..20].copy_from_slice(&[10, 0, 0, 2]);
+    frame[20 + 12] = 0x50;
+    let mut sum: u32 = [10, 0, 0, 1, 10, 0, 0, 2]
+        .chunks_exact(2)
+        .map(|c| u16::from_be_bytes([c[0], c[1]]) as u32)
+        .sum();
+    sum += 6 + (frame_len - 20) as u32;
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    frame[20 + 16..20 + 18].copy_from_slice(&(sum as u16).to_be_bytes());
+    let meta = GsoMeta {
+        flags: VIRTIO_F_NEEDS_CSUM,
+        gso_type: GSO_TCPV4,
+        hdr_len: 40,
+        gso_size: gso_size as u16,
+        csum_start: 20,
+        csum_offset: 16,
+    };
+    let mut wire = vec![0u8; 10];
+    meta.write(&mut wire);
+    wire.extend_from_slice(&frame);
+    fs::write(format!("{}/gso_frame", out_dir), wire).unwrap();
 }

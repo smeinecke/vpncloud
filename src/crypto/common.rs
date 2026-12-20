@@ -281,6 +281,13 @@ impl<P: Payload> PeerCrypto<P> {
         self.core.is_some()
     }
 
+    /// Whether the negotiated channel is encrypted; aggregates holding whole
+    /// kernel superframes are only sent over an established encrypted
+    /// session, plain sessions stay on ordinary messages.
+    pub fn is_encrypted(&self) -> bool {
+        self.core.is_some()
+    }
+
     pub fn algorithm_name(&self) -> &'static str {
         if let Some(ref core) = self.core {
             let algo = core.algorithm();
