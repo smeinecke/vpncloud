@@ -33,6 +33,20 @@ diverged significantly in features and wire protocol extensions, and is
 not affiliated with the upstream project. Credit for the original design
 and implementation remains with Dennis.
 
+Contributors whose work this project builds on, beyond the commit
+history itself:
+
+* [Lyamc](https://github.com/Lyamc) - reference implementations for the
+  native websocket listen support and the seccomp filter design in his
+  fork; both were reimplemented here rather than cherry-picked, so the
+  credit does not appear in git authorship
+* the upstream contributors preserved in the commit history:
+  ZpmFred, Zack, Grzegorz Grasza, Jeffrey Schiller, Kirill Isakov,
+  Martin Hauke, Oscar Rainford, SwagColoredKitteh and i1i1
+
+If your work ended up in here without credit, that is an oversight -
+please open an issue.
+
 
 ### Project Status
 This project is still [under development](CHANGELOG.md) but has reached a
