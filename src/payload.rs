@@ -659,3 +659,65 @@ mod gso_tests {
         assert_eq!(scratch.segment(1), &p2[..]);
     }
 }
+
+#[cfg(test)]
+mod partial_seed_tests {
+    use super::*;
+
+    fn sum16t(data: &[u8]) -> u32 {
+        let mut sum: u32 = data.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]]) as u32).sum();
+        if data.len() % 2 == 1 {
+            sum += (*data.last().unwrap() as u32) << 8;
+        }
+        sum
+    }
+
+    /// A UDP datagram carrying a NEEDS_CSUM pseudo-header seed, as the kernel
+    /// reports it, plus the same datagram with the completed checksum.
+    fn seeded_and_completed(payload: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let len = 28 + payload.len();
+        let mut p = vec![0u8; len];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+        p[6] = 0x40;
+        p[8] = 64;
+        p[9] = 17;
+        p[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        p[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        fix_ipv4_checksums(&mut p);
+        p[20..22].copy_from_slice(&1234u16.to_be_bytes());
+        p[22..24].copy_from_slice(&4321u16.to_be_bytes());
+        p[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        p[28..].copy_from_slice(payload);
+        let seed = fold_sum(sum16t(&p[12..20]) + 17 + (8 + payload.len()) as u32);
+        let mut seeded = p.clone();
+        seeded[26..28].copy_from_slice(&seed.to_be_bytes());
+        let sum = sum16t(&p[12..20]) + 17 + (8 + payload.len()) as u32 + sum16t(&p[20..]);
+        let csum = !fold_sum(sum);
+        p[26..28].copy_from_slice(&(if csum == 0 { 0xffff } else { csum }).to_be_bytes());
+        (seeded, p)
+    }
+
+    #[test]
+    fn fix_partial_checksum_reconstructs_completed() {
+        let (seeded, completed) = seeded_and_completed(&[0x42; 500]);
+        let mut fixed = seeded.clone();
+        fix_partial_checksum(&mut fixed, 20, 6);
+        assert_eq!(completed, fixed);
+    }
+
+    #[test]
+    fn udp_gso_span_validates_partial_seeds() {
+        let (s1, _) = seeded_and_completed(&[0x11; 500]);
+        let (s2, _) = seeded_and_completed(&[0x22; 500]);
+        let partials = [Some((20u16, 6u16)), Some((20u16, 6u16))];
+        assert_eq!(2, udp_gso_span(&[&s1, &s2], &partials, 16000));
+        // a corrupted seed must not merge
+        let mut bad = s1.clone();
+        bad[26] ^= 0xff;
+        assert_eq!(0, udp_gso_span(&[&bad, &s2], &partials, 16000));
+        // checksum offsets that do not describe UDP must not merge
+        let wrong_off = [Some((20u16, 6u16)), Some((0u16, 6u16))];
+        assert_eq!(0, udp_gso_span(&[&s1, &s2], &wrong_off, 16000));
+    }
+}

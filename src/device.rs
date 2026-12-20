@@ -565,6 +565,11 @@ impl Device for TunTapDevice {
                 }
             }
             let read = read as usize;
+            if read == 0 {
+                // A tun descriptor never signals EOF, but spinning on a
+                // zero read would starve the event loop all the same.
+                break;
+            }
             if read <= tun_rs::VIRTIO_NET_HDR_LEN {
                 warn!("Ignoring short virtio-net frame of {} bytes", read);
                 continue;
@@ -659,6 +664,11 @@ impl Device for TunTapDevice {
                 };
             }
             let read = read as usize;
+            if read == 0 {
+                // A tun descriptor never signals EOF, but spinning on a
+                // zero read would starve the event loop all the same.
+                return Ok(FrameRead::Blocked);
+            }
             if read <= tun_rs::VIRTIO_NET_HDR_LEN {
                 warn!("Ignoring short virtio-net frame of {} bytes", read);
                 continue;
@@ -868,7 +878,7 @@ fn read_gso_limit(ifname: &str, key: &str) -> Option<usize> {
 }
 
 enum MockFrame {
-    Plain(Vec<u8>),
+    Plain(Vec<u8>, Option<(u16, u16)>),
     Gso(GsoMeta, Vec<u8>),
 }
 
@@ -885,7 +895,13 @@ impl MockDevice {
     }
 
     pub fn put_inbound(&mut self, data: Vec<u8>) {
-        self.inbound.push_back(MockFrame::Plain(data))
+        self.inbound.push_back(MockFrame::Plain(data, None))
+    }
+
+    /// Queues a plain frame carrying a `NEEDS_CSUM` partial checksum seed
+    /// with the given virtio `csum_start`/`csum_offset`.
+    pub fn put_inbound_partial(&mut self, data: Vec<u8>, partial: (u16, u16)) {
+        self.inbound.push_back(MockFrame::Plain(data, Some(partial)))
     }
 
     /// Queues a segmented frame; delivered via `read_frame` when offload is
@@ -931,7 +947,7 @@ impl Device for MockDevice {
     fn read(&mut self, buffer: &mut MsgBuffer) -> Result<(), Error> {
         if let Some(frame) = self.inbound.pop_front() {
             let data = match frame {
-                MockFrame::Plain(data) | MockFrame::Gso(_, data) => data,
+                MockFrame::Plain(data, _) | MockFrame::Gso(_, data) => data,
             };
             buffer.clear();
             buffer.set_length(data.len());
@@ -956,11 +972,11 @@ impl Device for MockDevice {
             return Ok(FrameRead::Unsupported);
         }
         match self.inbound.pop_front() {
-            Some(MockFrame::Plain(data)) => {
+            Some(MockFrame::Plain(data, partial)) => {
                 buffer.clear();
                 buffer.set_length(data.len());
                 buffer.message_mut().copy_from_slice(&data);
-                Ok(FrameRead::Plain(None))
+                Ok(FrameRead::Plain(partial))
             }
             Some(MockFrame::Gso(meta, data)) => {
                 buffer.clear();

@@ -394,3 +394,149 @@ fn gso_broadcast_single_capable_peer_plus_legacy() {
     }
     assert_eq!(None, sim.pop_payload(node3));
 }
+
+/// A UDP datagram as the kernel reports it with NEEDS_CSUM: the checksum
+/// field holds the folded, uncomplemented pseudo-header seed instead of a
+/// completed checksum. Frame is otherwise identical to `udp_packet`.
+fn udp_packet_seed(dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
+    let len = 28 + payload.len();
+    let mut p = vec![0u8; len];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+    p[6] = 0x40; // DF
+    p[8] = 64;
+    p[9] = 17;
+    p[12..16].copy_from_slice(&[10, 0, 0, 1]);
+    p[16..20].copy_from_slice(&dst);
+    fix_ip_checksum(&mut p[..20]);
+    p[20..22].copy_from_slice(&1234u16.to_be_bytes());
+    p[22..24].copy_from_slice(&4321u16.to_be_bytes());
+    p[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+    p[28..].copy_from_slice(payload);
+    let seed = fold(sum16(&p[12..20]) + 17 + (8 + payload.len()) as u32);
+    p[26..28].copy_from_slice(&seed.to_be_bytes());
+    p
+}
+
+/// Verifies the UDP checksum of a completed datagram.
+fn udp_checksum_valid(pkt: &[u8]) -> bool {
+    let sum = sum16(&pkt[12..20]) + 17 + sum16(&pkt[20..]) + u16::from_be_bytes([pkt[24], pkt[25]]) as u32;
+    fold(sum) == 0xffff
+}
+
+#[test]
+fn gso_udp_partial_seeds_merge_and_complete() {
+    // Kernel-style NEEDS_CSUM datagrams: the merge must accept the valid
+    // pseudo-header seeds and the legacy peer must receive the originals
+    // with correctly completed checksums.
+    let mut sim = TunSimulator::new();
+    let node1 = sim.add_node(
+        false,
+        &Config { mode: Mode::Switch, ..tun_config("10.0.0.1/32") },
+    );
+    let node2 = sim.add_node(false, &tun_config("10.0.0.5/32"));
+    sim.get_node(node1).device().set_offload(true);
+    {
+        let d = sim.get_node(node2).device();
+        d.set_offload(true);
+        d.set_inject(true);
+    }
+    let node3 = sim.add_node(false, &tun_config("10.0.0.7/32"));
+    sim.connect(node1, node2);
+    sim.connect(node1, node3);
+    sim.simulate_all_messages();
+    assert!(sim.is_connected(node1, node3));
+
+    let p1 = udp_packet_seed([10, 0, 0, 9], &[0x11; 500]);
+    let p2 = udp_packet_seed([10, 0, 0, 9], &[0x22; 500]);
+    {
+        let d = sim.get_node(node1).device();
+        d.put_inbound_partial(p1, (20, 6));
+        d.put_inbound_partial(p2, (20, 6));
+    }
+    sim.fire_device_event(node1);
+    sim.simulate_all_messages();
+    // node2 receives the merged aggregate.
+    let (meta, frame) = sim.pop_outbound_frame(node2).expect("aggregate delivered");
+    assert_eq!(meta.expect("UDP_L4 metadata").gso_type, GSO_UDP_L4);
+    assert_eq!(frame.len(), 1028);
+    // node3 receives the originals with completed, valid checksums.
+    for i in 0..2 {
+        let pkt = sim.pop_payload(node3).unwrap_or_else(|| panic!("datagram {} delivered", i));
+        assert_eq!(pkt.len(), 528);
+        assert!(udp_checksum_valid(&pkt), "checksum completed correctly");
+    }
+}
+
+#[test]
+fn gso_udp_bad_seed_not_merged() {
+    // A forged partial seed must not merge: the datagrams travel unmerged.
+    let mut sim = TunSimulator::new();
+    let (node1, node2) = connect_pair(&mut sim, true, true, true);
+    let mut p1 = udp_packet_seed([10, 0, 0, 2], &[0x11; 500]);
+    p1[26] ^= 0xff; // corrupt the seed
+    let p2 = udp_packet_seed([10, 0, 0, 2], &[0x22; 500]);
+    {
+        let d = sim.get_node(node1).device();
+        d.put_inbound_partial(p1, (20, 6));
+        d.put_inbound_partial(p2, (20, 6));
+    }
+    sim.fire_device_event(node1);
+    sim.simulate_all_messages();
+    // No aggregate: two ordinary datagrams arrive without metadata.
+    for _ in 0..2 {
+        let (meta, frame) = sim.pop_outbound_frame(node2).expect("datagram delivered");
+        assert_eq!(None, meta);
+        assert_eq!(528, frame.len());
+    }
+    assert_eq!(None, sim.pop_outbound_frame(node2));
+}
+
+#[test]
+fn gso_interleaved_drain_preserves_order() {
+    // Plain packets, superframes and mergeable runs interleaved in one
+    // device drain must leave in exact read order: each superframe flushes
+    // the plain run collected so far.
+    let mut sim = TunSimulator::new();
+    let (node1, node2) = connect_pair(&mut sim, true, true, true);
+    let p1 = udp_packet([10, 0, 0, 2], &[0x01; 100]);
+    let (m1, g1) = tcp_gso_frame(2);
+    let p2 = udp_packet([10, 0, 0, 2], &[0x02; 400]);
+    let p3 = udp_packet([10, 0, 0, 2], &[0x03; 400]);
+    let (m2, g2) = tcp_gso_frame(3);
+    let p4 = udp_packet([10, 0, 0, 2], &[0x04; 100]);
+    {
+        let d = sim.get_node(node1).device();
+        d.put_inbound(p1.clone());
+        d.put_inbound_gso(m1, g1.clone());
+        d.put_inbound(p2.clone());
+        d.put_inbound(p3.clone());
+        d.put_inbound_gso(m2, g2.clone());
+        d.put_inbound(p4.clone());
+    }
+    sim.fire_device_event(node1);
+    sim.simulate_all_messages();
+
+    // 1. p1 as an ordinary packet
+    let (meta, frame) = sim.pop_outbound_frame(node2).expect("p1");
+    assert_eq!(None, meta);
+    assert_eq!(frame, p1);
+    // 2. first superframe whole
+    let (meta, frame) = sim.pop_outbound_frame(node2).expect("g1");
+    assert_eq!(GSO_TCPV4, meta.expect("tcp meta").gso_type);
+    assert_eq!(frame, g1);
+    // 3. p2+p3 merged into one UDP_L4 aggregate
+    let (meta, frame) = sim.pop_outbound_frame(node2).expect("merged p2+p3");
+    let meta = meta.expect("udp meta");
+    assert_eq!(GSO_UDP_L4, meta.gso_type);
+    assert_eq!(frame.len(), 28 + 400 + 400);
+    // 4. second superframe whole
+    let (meta, frame) = sim.pop_outbound_frame(node2).expect("g2");
+    assert_eq!(GSO_TCPV4, meta.expect("tcp meta").gso_type);
+    assert_eq!(frame, g2);
+    // 5. p4 as an ordinary packet
+    let (meta, frame) = sim.pop_outbound_frame(node2).expect("p4");
+    assert_eq!(None, meta);
+    assert_eq!(frame, p4);
+    assert_eq!(None, sim.pop_outbound_frame(node2));
+}

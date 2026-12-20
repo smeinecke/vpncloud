@@ -94,8 +94,8 @@ impl GsoMeta {
     }
 
     /// Converts to the kernel's `virtio_net_hdr` codec for device writes.
-    /// The kernel header carries a trailing `num_buffers` field that the wire
-    /// format omits; it is set to zero.
+    /// The kernel header is exactly the 10 wire bytes in native byte order;
+    /// on little-endian hosts the layouts coincide.
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     pub fn encode_virtio(self, dst: &mut [u8]) {
         debug_assert!(dst.len() >= tun_rs::VIRTIO_NET_HDR_LEN);

@@ -249,7 +249,36 @@ wait_ping ns1 10.7.0.2 30 || fail "ws: ping did not recover after proxy+client r
 record "ws: fresh handshake restores tunnel after restart"
 killall_nodes
 
-# === Test 9: throughput requirement ===
+# === Test 9: DATA_GSO aggregation evidence ===
+# Bulk TCP makes the kernel emit TSO superframes on the tun device. When both
+# peers negotiate DATA_GSO the sender must forward them as single aggregates
+# and the receiver must inject them as aggregates - visible in the debug logs
+# - while ordinary delivery keeps working.
+N=$((N + 1))
+add_tun ns1 vpn8 10.8.0.1; add_tun ns2 vpn8 10.8.0.2
+start_node ns1 node1g --type tun --device vpn8 --ip 10.8.0.1/24 \
+    --listen $U1:$N --peer $U2:$N --password test123 --algorithm aes256 --no-port-forwarding
+start_node ns2 node2g --type tun --device vpn8 --ip 10.8.0.2/24 \
+    --listen $U2:$N --peer $U1:$N --password test123 --algorithm aes256 --no-port-forwarding
+wait_ping ns1 10.8.0.2 || fail "gso: ping failed"
+if ! grep -q "Enabled virtio-net offload" /node1g.log \
+    || ! grep -q "Enabled virtio-net offload" /node2g.log; then
+    echo "SKIP: gso: kernel or tun device without virtio-net offload support"
+    RESULTS+=("SKIP  gso: kernel without virtio-net offload support")
+else
+    ip netns exec ns2 iperf3 -s -1 -p 5202 >/dev/null 2>&1 &
+    sleep 1
+    ip netns exec ns1 iperf3 -c 10.8.0.2 -p 5202 -t 5 >/dev/null 2>&1
+    grep -q "Forwarding GSO aggregate" /node1g.log \
+        || fail "gso: no aggregate forwarding on the sender"
+    grep -q "Injecting GSO aggregate" /node2g.log \
+        || fail "gso: no aggregate injection on the receiver"
+    wait_ping ns1 10.8.0.2 || fail "gso: ping failed after aggregation"
+    record "gso: kernel superframes forwarded and injected as aggregates"
+fi
+killall_nodes
+
+# === Test 10: throughput requirement ===
 N=$((N + 1))
 start_node ns1 node1f --type tun --device vpn4 --ip 10.9.0.1/24 \
     --listen $U1:$N --peer $U2:$N --password test123 --no-port-forwarding
