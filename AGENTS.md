@@ -36,6 +36,10 @@ PERF_TOLERANCE_PCT=30 cargo bench --bench perf_gate
 
 `benches/perf_baseline.txt` is machine-specific; fair comparisons are
 same-run. `cargo bench --bench criterion` runs the criterion benches.
+The `table_lookup_cold` measurement flakes on shared CI runners (single
+outlier runs 40+ percent over baseline while everything else stays
+flat); a rerun clears it, so check whether the failure is isolated to
+that bench before believing a regression. Tracked in issue #55.
 Both bench crates include sources via `benches/.code.rs`, so they see
 the `#[cfg(test)]` simulator internals.
 
@@ -122,7 +126,11 @@ Release procedure:
 
 1. Prepend a `vpncloud (<version>) stable; urgency=medium` entry to
    `assets/changelog.txt` (deb changelog format, not markdown).
-2. Ensure `Cargo.toml` `version` matches the release version.
+2. Ensure `Cargo.toml` `version` matches the release version AND sync
+   `Cargo.lock` (a plain `cargo check` rewrites the root package entry).
+   The packaging actions build with `--locked` and the verify job only
+   greps `Cargo.toml`, so a stale lock file passes verify and then fails
+   every build job - v2.4.3 had to be retagged over this.
 3. `git tag v<version> && git push origin v<version>`.
 
 The `verify` job fails fast if tag, `Cargo.toml` version and the top
