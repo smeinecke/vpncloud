@@ -7,10 +7,14 @@
 #             bound, what eligibility looks like without any aggregation
 #   normal  - both peers default, uniform UDP flood: aggregation active,
 #             what remains for UDP_SEGMENT to coalesce
-#   mixed   - both peers default, two parallel floods of different sizes
-#             plus a small-packet flow: realistic size diversity breaking
+#   mixed   - both peers default, two parallel floods of different sizes:
+#             flow diversity breaking merges, size diversity breaking
 #             equal-length runs
-# Runtime is about 4 minutes since stats write out every 60 seconds.
+#   legacy-tcp - both peers with --no-data-gso, TCP flood: the realistic
+#             bulk-traffic case for legacy peers. TCP superframes cannot
+#             forward whole to legacy destinations, so the cloud splitter
+#             produces uniform-MSS consecutive segments.
+# Runtime is about 5 minutes since stats write out every 60 seconds.
 set -u
 
 PIDS=
@@ -114,8 +118,11 @@ FLOOD_MIXED='ip netns exec ns1 iperf3 -c 10.0.0.2 -p 5201 -u -b 0 -l 1400 -t '"$
     ip netns exec ns1 iperf3 -c 10.0.0.2 -p 5202 -u -b 0 -l 700 -t '"$FLOOD_TIME"' >/dev/null 2>&1
     wait'
 
+FLOOD_TCP='ip netns exec ns1 iperf3 -c 10.0.0.2 -p 5201 -t '"$FLOOD_TIME"' >/dev/null 2>&1'
+
 scenario legacy "--no-data-gso" "--no-data-gso" "$FLOOD_UNIFORM"
 scenario normal "" "" "$FLOOD_UNIFORM"
 scenario mixed "" "" "$FLOOD_MIXED"
+scenario legacy-tcp "--no-data-gso" "--no-data-gso" "$FLOOD_TCP"
 
 echo "DONE"
