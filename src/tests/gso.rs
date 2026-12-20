@@ -66,6 +66,20 @@ fn udp_packet(dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
     p
 }
 
+/// `udp_packet` with a custom destination port; the checksum is recomputed
+/// so the datagram stays valid.
+fn udp_packet_port(dst: [u8; 4], dport: u16, payload: &[u8]) -> Vec<u8> {
+    let mut seg = udp_packet(dst, payload);
+    seg[22..24].copy_from_slice(&dport.to_be_bytes());
+    seg[26] = 0;
+    seg[27] = 0;
+    let ulen = seg.len() - 20;
+    let sum = sum16(&seg[12..20]) + 17 + ulen as u32 + sum16(&seg[20..]);
+    let csum = !fold(sum);
+    seg[26..28].copy_from_slice(&(if csum == 0 { 0xffff } else { csum }).to_be_bytes());
+    seg
+}
+
 /// A TCPv4 superframe 10.0.0.1 -> `dst` of `segments` segments, as the
 /// kernel would report it (NEEDS_CSUM with the pseudo-header seed).
 fn tcp_gso_frame(segments: usize) -> (GsoMeta, Vec<u8>) {
@@ -765,19 +779,7 @@ fn split_segments_drain_past_iteration_cap() {
     let (node1, node2) = connect_pair(&mut sim, true, true, true);
     // Distinct destination ports keep the segments out of the userspace
     // merge so each must drain individually.
-    let segments: Vec<Vec<u8>> = (0u16..100)
-        .map(|i| {
-            let mut seg = udp_packet([10, 0, 0, 2], &i.to_be_bytes());
-            seg[22..24].copy_from_slice(&(4000u16 + i).to_be_bytes());
-            seg[26] = 0;
-            seg[27] = 0;
-            let ulen = seg.len() - 20;
-            let sum = sum16(&seg[12..20]) + 17 + ulen as u32 + sum16(&seg[20..]);
-            let csum = !fold(sum);
-            seg[26..28].copy_from_slice(&(if csum == 0 { 0xffff } else { csum }).to_be_bytes());
-            seg
-        })
-        .collect();
+    let segments: Vec<Vec<u8>> = (0u16..100).map(|i| udp_packet_port([10, 0, 0, 2], 4000 + i, &i.to_be_bytes())).collect();
     sim.get_node(node1).device().put_inbound_split(segments.clone());
     sim.fire_device_event(node1);
     sim.simulate_all_messages();
@@ -786,4 +788,48 @@ fn split_segments_drain_past_iteration_cap() {
         assert_eq!(&written, seg, "segment {} corrupted or reordered", i);
     }
     assert!(sim.pop_payload(node2).is_none(), "extra frame delivered");
+}
+
+#[test]
+fn udpseg_eligibility_counts_same_peer_runs() {
+    // Same-length plain DATA datagrams to one peer form UDP_SEGMENT-eligible
+    // runs; a length change or an isolated datagram does not qualify. The
+    // ports differ so the userspace merge cannot aggregate them first.
+    let mut sim = TunSimulator::new();
+    let (node1, node2) = connect_pair(&mut sim, true, true, true);
+    // Calibrate the post-encryption wire size of one 100-byte datagram with
+    // a single-datagram event: the counters measure staged ciphertext.
+    sim.get_node(node1).device().put_inbound(udp_packet_port([10, 0, 0, 2], 5000, &[7u8; 100]));
+    sim.fire_device_event(node1);
+    sim.simulate_all_messages();
+    let wire100 = sim.get_node(node1).path_counters().udpseg_data_bytes;
+    assert!(wire100 > 128, "the datagram is on the wire at all");
+    let before = sim.get_node(node1).path_counters().udpseg_data_datagrams;
+    {
+        let d = sim.get_node(node1).device();
+        let mut port = 5000u16;
+        // run of three 100-byte datagrams
+        for _ in 0..3 {
+            port += 1;
+            d.put_inbound(udp_packet_port([10, 0, 0, 2], port, &[7u8; 100]));
+        }
+        // isolated 60-byte datagram
+        port += 1;
+        d.put_inbound(udp_packet_port([10, 0, 0, 2], port, &[7u8; 60]));
+        // run of two 100-byte datagrams
+        for _ in 0..2 {
+            port += 1;
+            d.put_inbound(udp_packet_port([10, 0, 0, 2], port, &[7u8; 100]));
+        }
+    }
+    sim.fire_device_event(node1);
+    sim.simulate_all_messages();
+    let sender = sim.get_node(node1).path_counters();
+    assert_eq!(before + 6, sender.udpseg_data_datagrams, "all six datagrams counted");
+    assert_eq!(5, sender.udpseg_eligible_datagrams, "the isolated one does not qualify");
+    assert_eq!(1, sender.udpseg_run_lengths[1], "one run of exactly 3");
+    assert_eq!(1, sender.udpseg_run_lengths[0], "one run of exactly 2");
+    assert_eq!(0, sender.udpseg_run_lengths[2]);
+    assert_eq!(5 * wire100, sender.udpseg_eligible_bytes, "eligible bytes cover both runs");
+    while sim.pop_outbound_frame(node2).is_some() {}
 }

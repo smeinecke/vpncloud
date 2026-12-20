@@ -117,6 +117,18 @@ pub struct PathCounters {
     pub send_datagrams: u64,
     /// Flushes the socket only partly accepted.
     pub send_short: u64,
+    /// Plain DATA datagrams staged, the denominator of the eligibility
+    /// fraction.
+    pub udpseg_data_datagrams: u64,
+    /// Bytes carried in plain DATA datagrams.
+    pub udpseg_data_bytes: u64,
+    /// Plain DATA datagrams in same-peer equal-length runs of at least two,
+    /// the bytes of which UDP_SEGMENT grouping could coalesce.
+    pub udpseg_eligible_datagrams: u64,
+    /// Bytes carried in eligible datagrams.
+    pub udpseg_eligible_bytes: u64,
+    /// Run lengths observed: exactly 2, 3, 4, 5 to 8, and 9 or more.
+    pub udpseg_run_lengths: [u64; 5],
     /// Superframes forwarded whole to at least one capable peer.
     pub gso_fwd_whole: u64,
     /// Superframes software-split because at least one destination is legacy.
@@ -166,6 +178,27 @@ impl PathCounters {
             _ => 3,
         };
         self.send_flush_size_buckets[bucket] += 1;
+    }
+
+    /// Counts one maximal run of consecutive same-peer equal-length plain
+    /// DATA datagrams; runs below two are not UDP_SEGMENT material.
+    #[inline]
+    pub fn count_udpseg_run(&mut self, run_len: usize, len: u64) {
+        self.udpseg_data_datagrams += run_len as u64;
+        self.udpseg_data_bytes += run_len as u64 * len;
+        if run_len < 2 {
+            return;
+        }
+        self.udpseg_eligible_datagrams += run_len as u64;
+        self.udpseg_eligible_bytes += run_len as u64 * len;
+        let bucket = match run_len {
+            2 => 0,
+            3 => 1,
+            4 => 2,
+            5..=8 => 3,
+            _ => 4,
+        };
+        self.udpseg_run_lengths[bucket] += 1;
     }
 }
 
@@ -333,6 +366,19 @@ impl TrafficStats {
         )?;
         writeln!(out, "  sock_recv: {{ calls: {}, datagrams: {} }}", p.sock_recv_calls, p.sock_recv_datagrams)?;
         writeln!(out, "  send: {{ datagrams: {}, short: {} }}", p.send_datagrams, p.send_short)?;
+        writeln!(
+            out,
+            "  udpseg: {{ data_datagrams: {}, data_bytes: {}, eligible_datagrams: {}, eligible_bytes: {}, runs: {{ len2: {}, len3: {}, len4: {}, len5to8: {}, len9plus: {} }} }}",
+            p.udpseg_data_datagrams,
+            p.udpseg_data_bytes,
+            p.udpseg_eligible_datagrams,
+            p.udpseg_eligible_bytes,
+            p.udpseg_run_lengths[0],
+            p.udpseg_run_lengths[1],
+            p.udpseg_run_lengths[2],
+            p.udpseg_run_lengths[3],
+            p.udpseg_run_lengths[4]
+        )?;
         writeln!(
             out,
             "  gso_forward: {{ whole: {}, split: {}, split_segments: {} }}",
