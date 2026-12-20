@@ -136,6 +136,10 @@ fn resolve_peer_group(names: &[String]) -> AddrList {
 struct SendStage {
     bufs: Vec<MsgBuffer>,
     addrs: [SocketAddr; SEND_BATCH_SIZE],
+    /// Whether the staged datagram is a plain DATA message; UDP_SEGMENT
+    /// eligibility is only meaningful for those and must be marked before
+    /// encryption since the stage only sees bytes.
+    data: [bool; SEND_BATCH_SIZE],
     pending: usize,
 }
 
@@ -144,6 +148,7 @@ impl SendStage {
         Self {
             bufs: (0..SEND_BATCH_SIZE).map(|_| MsgBuffer::new(0)).collect(),
             addrs: [SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0); SEND_BATCH_SIZE],
+            data: [false; SEND_BATCH_SIZE],
             pending: 0,
         }
     }
@@ -159,9 +164,10 @@ impl SendStage {
     }
 
     /// Copies a datagram into the stage. The caller must ensure the stage
-    /// is not full.
+    /// is not full. `is_data` marks plain DATA messages for the UDP_SEGMENT
+    /// eligibility measurement.
     #[inline]
-    fn push(&mut self, addr: SocketAddr, data: &[u8]) {
+    fn push(&mut self, addr: SocketAddr, data: &[u8], is_data: bool) {
         // HOT PATH
         debug_assert!(!self.is_full());
         let idx = self.pending;
@@ -172,6 +178,7 @@ impl SendStage {
         buf.set_length(len);
         buf.message_mut()[..len].copy_from_slice(&data[..len]);
         self.addrs[idx] = addr;
+        self.data[idx] = is_data;
         self.pending += 1;
     }
 
@@ -188,6 +195,22 @@ impl SendStage {
             msgs.push(buf.message());
         }
         counters.count_send_flush(count);
+        // UDP_SEGMENT eligibility scan: maximal runs of consecutive same-peer
+        // equal-length plain DATA datagrams are what grouping could coalesce.
+        let mut i = 0;
+        while i < count {
+            if !self.data[i] {
+                i += 1;
+                continue;
+            }
+            let len = self.bufs[i].len();
+            let mut j = i + 1;
+            while j < count && self.data[j] && self.addrs[j] == self.addrs[i] && self.bufs[j].len() == len {
+                j += 1;
+            }
+            counters.count_udpseg_run(j - i, len as u64);
+            i = j;
+        }
         match socket.send_batch(&msgs, &self.addrs[..count]) {
             Ok(sent) if sent == count => (),
             Ok(sent) => {
@@ -367,7 +390,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             if self.send_stage.is_full() {
                 self.send_stage.flush(&mut self.socket, &mut self.traffic.path);
             }
-            self.send_stage.push(addr, self.broadcast_scratch.message());
+            self.send_stage.push(addr, self.broadcast_scratch.message(), type_ == crate::messages::MESSAGE_TYPE_DATA);
         }
         Ok(())
     }
@@ -375,12 +398,12 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
     /// Stages a datagram for sending. Staged datagrams are sent in batches
     /// by `flush_sends`, which must run before the event loop blocks.
     #[inline]
-    fn stage_send(&mut self, addr: SocketAddr, data: &[u8]) {
+    fn stage_send(&mut self, addr: SocketAddr, data: &[u8], is_data: bool) {
         // HOT PATH
         if self.send_stage.is_full() {
             self.flush_sends();
         }
-        self.send_stage.push(addr, data);
+        self.send_stage.push(addr, data, is_data);
     }
 
     /// Sends all staged datagrams in a single batched syscall.
@@ -395,11 +418,11 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
     }
 
     #[inline]
-    fn send_to(&mut self, addr: SocketAddr, msg: &mut MsgBuffer) -> Result<(), Error> {
+    fn send_to(&mut self, addr: SocketAddr, msg: &mut MsgBuffer, is_data: bool) -> Result<(), Error> {
         // HOT PATH
         debug!("Sending msg with {} bytes to {}", msg.len(), addr);
         self.traffic.count_out_traffic(addr, msg.len());
-        self.stage_send(addr, msg.message());
+        self.stage_send(addr, msg.message(), is_data);
         Ok(())
     }
 
@@ -412,7 +435,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             None => return Err(Error::Message("Sending to node that is not a peer")),
         };
         peer.crypto.send_message(type_, msg)?;
-        self.send_to(addr, msg)
+        self.send_to(addr, msg, type_ == crate::messages::MESSAGE_TYPE_DATA)
     }
 
     /// The locally supported negotiated wire features.
@@ -518,7 +541,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
         if self.send_stage.is_full() {
             self.send_stage.flush(&mut self.socket, &mut self.traffic.path);
         }
-        self.send_stage.push(addr, msg.message());
+        self.send_stage.push(addr, msg.message(), type_ == crate::messages::MESSAGE_TYPE_DATA);
     }
 
     /// Sends a GSO wire image (metadata prefix + aggregate) of `data` to
@@ -682,7 +705,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
         let mut msg = MsgBuffer::new(SPACE_BEFORE);
         peer_crypto.initialize(&mut msg)?;
         self.pending_inits.insert(addr, peer_crypto);
-        self.send_to(addr, &mut msg)
+        self.send_to(addr, &mut msg, false)
     }
 
     fn crypto_housekeep(&mut self) -> Result<(), Error> {
@@ -693,7 +716,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             match self.pending_inits.get_mut(&addr).unwrap().every_second(&mut msg) {
                 Err(_) => del.push(addr),
                 Ok(MessageResult::None) => (),
-                Ok(MessageResult::Reply) => self.send_to(addr, &mut msg)?,
+                Ok(MessageResult::Reply) => self.send_to(addr, &mut msg, false)?,
                 Ok(_) => unreachable!(),
             }
         }
@@ -702,7 +725,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             match self.peers.get_mut(&addr).unwrap().crypto.every_second(&mut msg) {
                 Err(_) => del.push(addr),
                 Ok(MessageResult::None) => (),
-                Ok(MessageResult::Reply) => self.send_to(addr, &mut msg)?,
+                Ok(MessageResult::Reply) => self.send_to(addr, &mut msg, false)?,
                 Ok(_) => unreachable!(),
             }
         }
@@ -1522,11 +1545,11 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             MessageResult::InitializedWithReply(info) => {
                 // COLD PATH
                 self.add_new_peer(src, info)?;
-                self.send_to(src, data)?
+                self.send_to(src, data, false)?
             }
             MessageResult::Reply => {
                 // COLD PATH
-                self.send_to(src, data)?
+                self.send_to(src, data, false)?
             }
             MessageResult::None => {
                 // COLD PATH
