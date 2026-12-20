@@ -7,7 +7,7 @@ use std::{
     io::{self, ErrorKind},
     net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket},
     os::unix::io::{AsRawFd, RawFd},
-    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
 };
 
 use super::util::{MockTimeSource, MsgBuffer, Time, TimeSource};
@@ -238,6 +238,26 @@ fn mark_udpseg_unsupported() {
     UDPSEG_SUPPORT.store(2, Ordering::SeqCst);
 }
 
+/// Smallest segment size a combined send has failed on with EMSGSIZE. The
+/// kernel rejects UDP_SEGMENT datagrams whose segments would themselves
+/// need fragmentation (gso_size plus headers over the path MTU), so
+/// oversized runs cannot use the offload at all and skip straight to plain
+/// sends once one failure has been seen. The cache is process-wide and
+/// therefore pessimistic for peers with larger path MTUs, which only costs
+/// the optimization, never correctness.
+#[cfg(target_os = "linux")]
+static UDPSEG_MIN_FAILED_SEGLEN: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+#[cfg(target_os = "linux")]
+fn udpseg_size_doomed(seg_len: usize) -> bool {
+    seg_len >= UDPSEG_MIN_FAILED_SEGLEN.load(Ordering::SeqCst)
+}
+
+#[cfg(target_os = "linux")]
+fn mark_udpseg_size_failed(seg_len: usize) {
+    UDPSEG_MIN_FAILED_SEGLEN.fetch_min(seg_len, Ordering::SeqCst);
+}
+
 /// Sends one UDP datagram carrying `segments` concatenated, tagged with
 /// the UDP_SEGMENT control message so the kernel splits it into one wire
 /// datagram per segment. All segments must have the same length and the
@@ -405,7 +425,7 @@ impl Socket for UdpSocket {
         let seg_len = segments[0].len();
         let mut sent = 0;
         while sent < segments.len() {
-            if udpseg_unsupported() {
+            if udpseg_unsupported() || udpseg_size_doomed(seg_len) {
                 break;
             }
             let mut total = 0;
@@ -423,6 +443,13 @@ impl Socket for UdpSocket {
                     if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOPROTOOPT)) {
                         mark_udpseg_unsupported();
                         warn!("UDP_SEGMENT not supported by this kernel, using plain sends: {}", e);
+                        break;
+                    }
+                    if e.raw_os_error() == Some(libc::EMSGSIZE) {
+                        // Segments needing fragmentation cannot use the
+                        // offload; the remainder leaves as plain datagrams,
+                        // which fragment as they always did.
+                        mark_udpseg_size_failed(seg_len);
                         break;
                     }
                     if sent > 0 {
