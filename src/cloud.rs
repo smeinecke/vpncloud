@@ -178,7 +178,7 @@ impl SendStage {
     /// Sends all staged datagrams in a single batched syscall. Errors are
     /// logged and the remaining datagrams are dropped, matching the previous
     /// per-datagram best-effort behavior.
-    fn flush<S: Socket>(&mut self, socket: &mut S) {
+    fn flush<S: Socket>(&mut self, socket: &mut S, counters: &mut crate::traffic::PathCounters) {
         if self.pending == 0 {
             return;
         }
@@ -187,9 +187,13 @@ impl SendStage {
         for buf in self.bufs.iter().take(count) {
             msgs.push(buf.message());
         }
+        counters.count_send_flush(count);
         match socket.send_batch(&msgs, &self.addrs[..count]) {
             Ok(sent) if sent == count => (),
-            Ok(sent) => error!("Only {} of {} batched datagrams were sent", sent, count),
+            Ok(sent) => {
+                counters.send_short += 1;
+                error!("Only {} of {} batched datagrams were sent", sent, count)
+            }
             Err(e) => error!("IOError when sending batched datagrams: {}", e),
         }
         self.pending = 0;
@@ -234,6 +238,11 @@ pub struct GenericCloud<D: Device, P: Protocol, S: Socket, TS: TimeSource> {
     /// Scratch for injecting split segments of a wire aggregate.
     inject_scratch: MsgBuffer,
     gso_split: SplitScratch,
+    /// Reused batch buffers for the test-support trigger methods, so
+    /// repeated triggers measure the drain cost the production event loop
+    /// has instead of a fresh allocation per event. Never used by `run`.
+    #[cfg(all(target_os = "linux", test))]
+    event_batch: Option<Vec<MsgBuffer>>,
     _dummy_p: PhantomData<P>,
     _dummy_ts: PhantomData<TS>,
 }
@@ -306,6 +315,8 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             gso_merge_scratch: MsgBuffer::new(100),
             inject_scratch: MsgBuffer::new(100),
             gso_split: SplitScratch::new(),
+            #[cfg(all(target_os = "linux", test))]
+            event_batch: None,
             crypto,
             config: config.clone(),
             _dummy_p: PhantomData,
@@ -354,7 +365,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
                 self.traffic.count_out_traffic(addr, msg_data.len());
             }
             if self.send_stage.is_full() {
-                self.send_stage.flush(&mut self.socket);
+                self.send_stage.flush(&mut self.socket, &mut self.traffic.path);
             }
             self.send_stage.push(addr, self.broadcast_scratch.message());
         }
@@ -374,7 +385,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
 
     /// Sends all staged datagrams in a single batched syscall.
     fn flush_sends(&mut self) {
-        self.send_stage.flush(&mut self.socket);
+        self.send_stage.flush(&mut self.socket, &mut self.traffic.path);
     }
 
     /// Returns whether datagrams are staged for sending
@@ -505,7 +516,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
         }
         self.traffic.count_out_traffic(addr, msg.len());
         if self.send_stage.is_full() {
-            self.send_stage.flush(&mut self.socket);
+            self.send_stage.flush(&mut self.socket, &mut self.traffic.path);
         }
         self.send_stage.push(addr, msg.message());
     }
@@ -1079,7 +1090,10 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
                 let dst = if span >= 2 { P::parse(views[0]).ok().map(|(_, dst)| dst) } else { None };
                 (span, dst)
             };
+            self.traffic.path.merge_scans += 1;
             if span >= 2 {
+                self.traffic.path.merge_spans += 1;
+                self.traffic.path.merge_members += span as u64;
                 let dst = dst.expect("spans only hold UDP packets");
                 match self.route_dest(dst) {
                     Ok(dest) => {
@@ -1202,12 +1216,16 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             // Pure unicast: prepend in place, no copy. The in-place mutation
             // is only safe because nothing reads `data` afterwards - with
             // legacy destinations the split below still needs the bare frame.
-            debug!("Forwarding GSO aggregate of {} bytes as {} segments", data.len(), nseg);
             let addr = capable[0];
-            if let Err(e) = self.send_data_gso(addr, meta, data) {
-                error!("Failed to send GSO aggregate to {}: {}", addr_nice(addr), e);
+            match self.send_data_gso(addr, meta, data) {
+                Ok(()) => {
+                    self.traffic.path.gso_fwd_whole += 1;
+                    debug!("Forwarding GSO aggregate of {} bytes as {} segments", data.len(), nseg);
+                }
+                Err(e) => error!("Failed to send GSO aggregate to {}: {}", addr_nice(addr), e),
             }
         } else if !capable.is_empty() {
+            self.traffic.path.gso_fwd_whole += 1;
             for &addr in &capable {
                 let msg = &mut self.broadcast_scratch;
                 msg.clear();
@@ -1221,6 +1239,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             }
         }
         if !legacy.is_empty() {
+            self.traffic.path.gso_fwd_split += 1;
             self.split_forward(meta, data, &legacy);
         }
     }
@@ -1238,6 +1257,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             }
         };
         debug!("Split {}-byte aggregate into {} segments for {} legacy peers", data.len(), count, dests.len());
+        self.traffic.path.gso_fwd_split_segments += count as u64;
         for &addr in dests {
             for i in 0..count {
                 let seg = self.gso_split.segment(i);
@@ -1368,9 +1388,13 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
         let len = data.len();
         debug!("Writing data to device: {} bytes", len);
         self.traffic.count_in_payload(src, dst, len);
-        if let Err(e) = self.device.write(data) {
-            error!("Failed to send via device: {}", e);
-            return Err(e);
+        match self.device.write(data) {
+            Ok(()) => self.traffic.path.dev_write_frames += 1,
+            Err(e) => {
+                self.traffic.path.dev_write_errors += 1;
+                error!("Failed to send via device: {}", e);
+                return Err(e);
+            }
         }
         if self.learning {
             // Learn single address
@@ -1404,16 +1428,24 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
         let frame_len = data.len() - GSO_META_LEN;
         let nseg = meta.segments(frame_len).max(1);
         self.traffic.count_in_payload_n(src, dst, meta.expanded_len(frame_len), nseg);
-        debug!("Injecting GSO aggregate: {} bytes, {} segments", frame_len, nseg);
+        self.traffic.path.gso_rx_aggregates += 1;
+        self.traffic.path.gso_rx_segments += nseg as u64;
         data.skip(GSO_META_LEN);
         match self.device.write_frame(data, &meta) {
-            Ok(FrameWrite::Injected) => (),
+            Ok(FrameWrite::Injected) => {
+                // Counted at the actual write: a silent kernel tail drop
+                // further down the stack remains invisible either way.
+                self.traffic.path.inject_whole += 1;
+                self.traffic.path.dev_write_frames += 1;
+                debug!("Injecting GSO aggregate: {} bytes, {} segments", frame_len, nseg);
+            }
             Ok(FrameWrite::Unsupported) => {
                 let count = match self.gso_split.split(meta, data.message_mut()) {
                     Ok(count) => count,
                     Err(e) => {
                         warn!("Dropping unsplittable GSO aggregate: {}", e);
                         self.traffic.count_dropped_payload(data.len());
+                        self.traffic.path.inject_dropped += 1;
                         return Ok(());
                     }
                 };
@@ -1421,12 +1453,17 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
                     self.inject_scratch.clear();
                     self.inject_scratch.clone_from(self.gso_split.segment(i));
                     if let Err(e) = self.device.write(&mut self.inject_scratch) {
+                        self.traffic.path.dev_write_errors += 1;
                         error!("Failed to send via device: {}", e);
                         return Err(e);
                     }
+                    self.traffic.path.dev_write_frames += 1;
                 }
+                self.traffic.path.inject_split += 1;
+                debug!("Injected GSO aggregate as {} split segments", count);
             }
             Err(e) => {
+                self.traffic.path.dev_write_errors += 1;
                 error!("Failed to send via device: {}", e);
                 return Err(e);
             }
@@ -1623,6 +1660,10 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
         // HOT PATH
         match self.socket.receive_batch(buffers, addrs) {
             Ok(count) => {
+                if count > 0 {
+                    self.traffic.path.sock_recv_calls += 1;
+                    self.traffic.path.sock_recv_datagrams += count as u64;
+                }
                 for i in 0..count {
                     self.process_socket_message(addrs[i], &mut buffers[i]);
                 }
@@ -1645,7 +1686,11 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             // right away.
             for _ in 0..64 {
                 let count = try_fail!(self.device.read_batch(buffers), "Failed to read from device: {}");
+                if count > 0 {
+                    self.traffic.path.dev_read_calls += 1;
+                }
                 for buffer in buffers.iter_mut().take(count) {
+                    self.traffic.path.count_dev_read(buffer.len());
                     if let Err(e) = self.handle_interface_data(buffer) {
                         error!("{}", e);
                     }
@@ -1673,6 +1718,8 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             match self.device.read_frame(&mut buffers[run]) {
                 Ok(FrameRead::Unsupported) | Ok(FrameRead::Blocked) => break,
                 Ok(FrameRead::Plain(partial)) => {
+                    self.traffic.path.dev_read_calls += 1;
+                    self.traffic.path.count_dev_read(buffers[run].len());
                     partials[run] = partial;
                     run += 1;
                     if run == buffers.len() {
@@ -1682,6 +1729,9 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
                     }
                 }
                 Ok(FrameRead::Gso(meta)) => {
+                    self.traffic.path.dev_read_calls += 1;
+                    self.traffic.path.count_dev_read(buffers[run].len());
+                    self.traffic.path.dev_read_segments += meta.segments(buffers[run].len()) as u64;
                     // The superframe sits in buffers[frame_at]; flushing the
                     // plain run must not make us lose track of that index.
                     let frame_at = run;
@@ -1830,16 +1880,24 @@ impl<P: Protocol> GenericCloud<MockDevice, P, MockSocket, MockTimeSource> {
 
     #[cfg(target_os = "linux")]
     pub fn trigger_socket_batch(&mut self) {
-        let mut buffers: Vec<MsgBuffer> = (0..RECV_BATCH_SIZE).map(|_| MsgBuffer::new(SPACE_BEFORE)).collect();
+        let mut buffers = self
+            .event_batch
+            .take()
+            .unwrap_or_else(|| (0..RECV_BATCH_SIZE).map(|_| MsgBuffer::new(SPACE_BEFORE)).collect());
         let mut addrs = [SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0); RECV_BATCH_SIZE];
         self.handle_socket_batch(&mut buffers, &mut addrs);
+        self.event_batch = Some(buffers);
         self.flush_sends();
     }
 
     #[cfg(target_os = "linux")]
     pub fn trigger_device_event(&mut self) {
-        let mut buffers: Vec<MsgBuffer> = (0..RECV_BATCH_SIZE).map(|_| MsgBuffer::new(SPACE_BEFORE)).collect();
+        let mut buffers = self
+            .event_batch
+            .take()
+            .unwrap_or_else(|| (0..RECV_BATCH_SIZE).map(|_| MsgBuffer::new(SPACE_BEFORE)).collect());
         self.handle_device_event(&mut buffers);
+        self.event_batch = Some(buffers);
         self.flush_sends();
     }
 
@@ -1868,6 +1926,10 @@ impl<P: Protocol> GenericCloud<MockDevice, P, MockSocket, MockTimeSource> {
     /// Whether DATA_GSO is negotiated and usable towards `addr`.
     pub fn gso_ready(&mut self, addr: &SocketAddr) -> bool {
         self.is_gso_peer(addr)
+    }
+
+    pub fn path_counters(&self) -> &crate::traffic::PathCounters {
+        &self.traffic.path
     }
 
     pub fn own_addresses(&self) -> &[SocketAddr] {
