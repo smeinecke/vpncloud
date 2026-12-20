@@ -276,14 +276,18 @@ fn send_udpseg(fd: RawFd, segments: &[&[u8]], addr: SocketAddr) -> Result<(), io
     for (i, seg) in segments.iter().enumerate() {
         iovecs[i] = libc::iovec { iov_base: seg.as_ptr() as *mut libc::c_void, iov_len: seg.len() };
     }
-    let mut control = [0u8; unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as _) } as usize];
+    // usize storage so the cmsghdr writes are properly aligned; 64 bytes
+    // comfortably cover the header plus the u16 payload.
+    let mut control = [0usize; 8];
+    let control_len = unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as _) } as usize;
+    debug_assert!(control_len <= std::mem::size_of_val(&control));
     let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
     hdr.msg_name = &mut name as *mut libc::sockaddr_in6 as *mut libc::c_void;
     hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
     hdr.msg_iov = iovecs.as_mut_ptr();
     hdr.msg_iovlen = segments.len();
     hdr.msg_control = control.as_mut_ptr() as *mut libc::c_void;
-    hdr.msg_controllen = control.len();
+    hdr.msg_controllen = control_len;
     // Safety: the control buffer is large enough for one cmsg header plus
     // the u16 payload per CMSG_SPACE, and the header/data pointers stay
     // within it. The iovecs point at the caller's segments which outlive
