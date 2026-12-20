@@ -84,11 +84,97 @@ impl TrafficEntry {
     }
 }
 
+/// Cumulative packet-path counters for measurement-driven optimization.
+///
+/// Unlike the per-period traffic entries these never roll over, so a
+/// measurement harness can diff two samples. Kernel tail drops below the
+/// tun queue are invisible to userspace; `dev_write_errors` only covers
+/// errors the write syscall reports.
+#[derive(Default)]
+pub struct PathCounters {
+    /// Read calls on the device that returned at least one frame.
+    pub dev_read_calls: u64,
+    /// Frames obtained from the device, plain and segmented.
+    pub dev_read_frames: u64,
+    /// Logical segments carried in frames read from the device.
+    pub dev_read_segments: u64,
+    /// Inner frame sizes read from the device: up to 64, 512, 1500, 4500,
+    /// 9000 bytes and anything beyond.
+    pub dev_read_size_buckets: [u64; 6],
+    /// Runs of the UDP merge scan over a plain batch.
+    pub merge_scans: u64,
+    /// Scans that formed a span of at least two datagrams.
+    pub merge_spans: u64,
+    /// Datagrams carried in merged spans.
+    pub merge_members: u64,
+    /// Socket receive batch calls that returned at least one datagram.
+    pub sock_recv_calls: u64,
+    /// Datagrams obtained in batched socket receives.
+    pub sock_recv_datagrams: u64,
+    /// Staged flush sizes: 1, 2-4, 5-8 and 9 or more datagrams.
+    pub send_flush_size_buckets: [u64; 4],
+    /// Datagrams handed to the socket in batched flushes.
+    pub send_datagrams: u64,
+    /// Flushes the socket only partly accepted.
+    pub send_short: u64,
+    /// Superframes forwarded whole to at least one capable peer.
+    pub gso_fwd_whole: u64,
+    /// Superframes software-split because at least one destination is legacy.
+    pub gso_fwd_split: u64,
+    /// Ordinary packets forwarded out of split superframes.
+    pub gso_fwd_split_segments: u64,
+    /// Aggregates accepted from peers.
+    pub gso_rx_aggregates: u64,
+    /// Logical segments carried in accepted aggregates.
+    pub gso_rx_segments: u64,
+    /// Aggregates injected into the device in one write.
+    pub inject_whole: u64,
+    /// Aggregates delivered through the software split fallback.
+    pub inject_split: u64,
+    /// Aggregates dropped because the software split failed.
+    pub inject_dropped: u64,
+    /// Frames written to the device, including split segments.
+    pub dev_write_frames: u64,
+    /// Device writes the kernel reported as failed.
+    pub dev_write_errors: u64,
+}
+
+impl PathCounters {
+    #[inline]
+    pub fn count_dev_read(&mut self, frame_len: usize) {
+        // HOT PATH
+        self.dev_read_frames += 1;
+        let bucket = match frame_len {
+            0..=64 => 0,
+            65..=512 => 1,
+            513..=1500 => 2,
+            1501..=4500 => 3,
+            4501..=9000 => 4,
+            _ => 5,
+        };
+        self.dev_read_size_buckets[bucket] += 1;
+    }
+
+    #[inline]
+    pub fn count_send_flush(&mut self, datagrams: usize) {
+        self.send_datagrams += datagrams as u64;
+        let bucket = match datagrams {
+            0 => return,
+            1 => 0,
+            2..=4 => 1,
+            5..=8 => 2,
+            _ => 3,
+        };
+        self.send_flush_size_buckets[bucket] += 1;
+    }
+}
+
 #[derive(Default)]
 pub struct TrafficStats {
     peers: HashMap<SocketAddr, TrafficEntry, Hash>,
     payload: HashMap<(Address, Address), TrafficEntry, Hash>,
     pub dropped: TrafficEntry,
+    pub path: PathCounters,
 }
 
 impl TrafficStats {
@@ -225,6 +311,36 @@ impl TrafficStats {
             self.dropped.out_bytes,
             self.dropped.out_packets
         )?;
+        let p = &self.path;
+        writeln!(out)?;
+        writeln!(out, "path_counters:")?;
+        writeln!(out, "  dev_read: {{ calls: {}, frames: {}, segments: {} }}", p.dev_read_calls, p.dev_read_frames, p.dev_read_segments)?;
+        writeln!(
+            out,
+            "  dev_read_size_buckets: {{ le64: {}, le512: {}, le1500: {}, le4500: {}, le9000: {}, gt9000: {} }}",
+            p.dev_read_size_buckets[0],
+            p.dev_read_size_buckets[1],
+            p.dev_read_size_buckets[2],
+            p.dev_read_size_buckets[3],
+            p.dev_read_size_buckets[4],
+            p.dev_read_size_buckets[5]
+        )?;
+        writeln!(out, "  merge: {{ scans: {}, spans: {}, members: {} }}", p.merge_scans, p.merge_spans, p.merge_members)?;
+        writeln!(
+            out,
+            "  send_flush_size_buckets: {{ one: {}, two_to_four: {}, five_to_eight: {}, nine_plus: {} }}",
+            p.send_flush_size_buckets[0], p.send_flush_size_buckets[1], p.send_flush_size_buckets[2], p.send_flush_size_buckets[3]
+        )?;
+        writeln!(out, "  sock_recv: {{ calls: {}, datagrams: {} }}", p.sock_recv_calls, p.sock_recv_datagrams)?;
+        writeln!(out, "  send: {{ datagrams: {}, short: {} }}", p.send_datagrams, p.send_short)?;
+        writeln!(
+            out,
+            "  gso_forward: {{ whole: {}, split: {}, split_segments: {} }}",
+            p.gso_fwd_whole, p.gso_fwd_split, p.gso_fwd_split_segments
+        )?;
+        writeln!(out, "  gso_receive: {{ aggregates: {}, segments: {} }}", p.gso_rx_aggregates, p.gso_rx_segments)?;
+        writeln!(out, "  inject: {{ whole: {}, split: {}, dropped: {} }}", p.inject_whole, p.inject_split, p.inject_dropped)?;
+        writeln!(out, "  dev_write: {{ frames: {}, errors: {} }}", p.dev_write_frames, p.dev_write_errors)?;
         Ok(())
     }
 }

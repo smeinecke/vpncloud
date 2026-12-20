@@ -722,3 +722,35 @@ fn gso_random_drain_matches_reference_model() {
         assert_eq!(None, sim.pop_outbound_frame(node2), "round {} extra output", round);
     }
 }
+
+/// The packet-path counters must track what actually happened in a mixed
+/// drain: merges counted once per scan, whole forwards and injections at
+/// the write, and plausible size accounting.
+#[test]
+fn gso_path_counters_reflect_drain_activity() {
+    let mut sim = TunSimulator::new();
+    let (node1, node2) = connect_pair(&mut sim, true, true, true);
+    {
+        let d = sim.get_node(node1).device();
+        for payload in [&b"aaaa"[..], &b"bbbb"[..]] {
+            d.put_inbound(udp_packet([10, 0, 0, 2], payload));
+        }
+        let (meta, frame) = tcp_gso_frame(2);
+        d.put_inbound_gso(meta, frame);
+    }
+    sim.fire_device_event(node1);
+    sim.simulate_all_messages();
+    let sender = sim.get_node(node1).path_counters();
+    assert_eq!(1, sender.merge_scans, "one merge scan at the run head");
+    assert_eq!(1, sender.merge_spans, "the two same-flow datagrams merge");
+    assert_eq!(2, sender.merge_members);
+    assert_eq!(1, sender.gso_fwd_whole, "superframe forwarded whole");
+    assert_eq!(3, sender.dev_read_frames, "two plain frames and one superframe");
+    assert!(sender.dev_read_size_buckets[0] > 0 || sender.dev_read_size_buckets[1] > 0, "small frames bucketed");
+    assert!(sender.send_datagrams >= 2, "merged aggregate and superframe datagrams staged");
+    while sim.pop_outbound_frame(node2).is_some() {}
+    let receiver = sim.get_node(node2).path_counters();
+    assert!(receiver.gso_rx_aggregates >= 1, "receiver accepted the superframe aggregate");
+    assert!(receiver.inject_whole + receiver.inject_split >= 1, "aggregate delivered at the write");
+    assert!(receiver.dev_write_frames >= 2, "merged datagram and aggregate written to the device");
+}
