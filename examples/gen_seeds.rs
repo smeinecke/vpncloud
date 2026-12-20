@@ -10,11 +10,20 @@ use ring::{
 use smallvec::smallvec;
 use vpncloud::{
     crypto::{core::CryptoCore, init::InitState, Algorithms, Payload},
-    gso::{GsoMeta, GSO_TCPV4, VIRTIO_F_NEEDS_CSUM},
+    gso::{check_frame, GsoMeta, GSO_META_LEN, GSO_TCPV4, VIRTIO_F_NEEDS_CSUM},
     messages::{NodeInfo, FEATURE_DATA_GSO},
     types::Range,
     util::MsgBuffer,
 };
+
+// Every generated GSO seed must pass the validator - a seed that the checked
+// parser rejects would only fuzz the rejection surface instead of the deep
+// split paths it is meant to reach.
+fn write_gso_seed(out_dir: &str, name: &str, wire: &[u8]) {
+    let meta = GsoMeta::read(wire).expect("seed must carry full metadata");
+    check_frame(&meta, &wire[GSO_META_LEN..], true).unwrap_or_else(|e| panic!("seed {} rejected: {}", name, e));
+    fs::write(format!("{}/{}", out_dir, name), wire).unwrap();
+}
 
 fn mk_info() -> NodeInfo {
     NodeInfo {
@@ -116,5 +125,100 @@ fn main() {
     let mut wire = vec![0u8; 10];
     meta.write(&mut wire);
     wire.extend_from_slice(&frame);
-    fs::write(format!("{}/gso_frame", out_dir), wire).unwrap();
+    write_gso_seed(&out_dir, "gso_frame", &wire);
+
+    // UDP_L4 superframe of two segments with a valid pseudo-header seed.
+    let udp_len = 28 + 2 * gso_size;
+    let mut uframe = vec![0u8; udp_len];
+    uframe[0] = 0x45;
+    uframe[2..4].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    uframe[6] = 0x40; // DF
+    uframe[8] = 64;
+    uframe[9] = 17;
+    uframe[12..16].copy_from_slice(&[10, 0, 0, 1]);
+    uframe[16..20].copy_from_slice(&[10, 0, 0, 2]);
+    uframe[24..26].copy_from_slice(&((udp_len - 20) as u16).to_be_bytes());
+    let mut sum: u32 = [10, 0, 0, 1, 10, 0, 0, 2]
+        .chunks_exact(2)
+        .map(|c| u16::from_be_bytes([c[0], c[1]]) as u32)
+        .sum();
+    sum += 17 + (udp_len - 20) as u32;
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    uframe[26..28].copy_from_slice(&(sum as u16).to_be_bytes());
+    let umeta = GsoMeta {
+        flags: VIRTIO_F_NEEDS_CSUM,
+        gso_type: vpncloud::gso::GSO_UDP_L4,
+        hdr_len: 28,
+        gso_size: gso_size as u16,
+        csum_start: 20,
+        csum_offset: 6,
+    };
+    let mut wire = vec![0u8; 10];
+    umeta.write(&mut wire);
+    wire.extend_from_slice(&uframe);
+    write_gso_seed(&out_dir, "gso_frame_udp", &wire);
+
+    // TCPv6 superframe of two segments with a valid pseudo-header seed.
+    let v6_len = 60 + 2 * gso_size;
+    let mut v6frame = vec![0u8; v6_len];
+    v6frame[0] = 0x60;
+    v6frame[4..6].copy_from_slice(&((v6_len - 40) as u16).to_be_bytes());
+    v6frame[6] = 6;
+    v6frame[7] = 64;
+    v6frame[8..24].copy_from_slice(&[0xfd; 16]);
+    v6frame[24..40].copy_from_slice(&[0xfc; 16]);
+    v6frame[40 + 12] = 0x50;
+    let mut sum: u32 = [0xfdu8; 16]
+        .iter()
+        .chain([0xfcu8; 16].iter())
+        .copied()
+        .collect::<Vec<u8>>()
+        .chunks_exact(2)
+        .map(|c| u16::from_be_bytes([c[0], c[1]]) as u32)
+        .sum();
+    sum += 6 + (v6_len - 40) as u32;
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    v6frame[40 + 16..40 + 18].copy_from_slice(&(sum as u16).to_be_bytes());
+    let v6meta = GsoMeta {
+        flags: VIRTIO_F_NEEDS_CSUM,
+        gso_type: vpncloud::gso::GSO_TCPV6,
+        hdr_len: 60,
+        gso_size: gso_size as u16,
+        csum_start: 40,
+        csum_offset: 16,
+    };
+    let mut wire = vec![0u8; 10];
+    v6meta.write(&mut wire);
+    wire.extend_from_slice(&v6frame);
+    write_gso_seed(&out_dir, "gso_frame_v6", &wire);
+
+    // Boundary frame: one full segment plus a single payload byte, the
+    // shortest valid two-segment superframe.
+    let blen = 40 + gso_size + 1;
+    let mut bframe = vec![0u8; blen];
+    bframe[0] = 0x45;
+    bframe[2..4].copy_from_slice(&(blen as u16).to_be_bytes());
+    bframe[6] = 0x40;
+    bframe[8] = 64;
+    bframe[9] = 6;
+    bframe[12..16].copy_from_slice(&[10, 0, 0, 1]);
+    bframe[16..20].copy_from_slice(&[10, 0, 0, 2]);
+    bframe[20 + 12] = 0x50;
+    let mut sum: u32 = [10, 0, 0, 1, 10, 0, 0, 2]
+        .chunks_exact(2)
+        .map(|c| u16::from_be_bytes([c[0], c[1]]) as u32)
+        .sum();
+    sum += 6 + (blen - 20) as u32;
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    bframe[20 + 16..20 + 18].copy_from_slice(&(sum as u16).to_be_bytes());
+    let mut wire = vec![0u8; 10];
+    meta.write(&mut wire);
+    wire.extend_from_slice(&bframe);
+    write_gso_seed(&out_dir, "gso_frame_boundary", &wire);
 }

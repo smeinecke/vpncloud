@@ -328,10 +328,21 @@ impl Socket for UdpSocket {
 
 #[cfg(target_os = "linux")]
 fn set_ip_mtu_discover_dont(fd: RawFd) -> io::Result<()> {
-    const OPTS: [(libc::c_int, libc::c_int); 2] =
-        [(libc::IPPROTO_IP, libc::IP_MTU_DISCOVER), (libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER)];
-    let mut prev = [0 as libc::c_int; OPTS.len()];
-    for (i, (level, name)) in OPTS.iter().enumerate() {
+    const V4: (libc::c_int, libc::c_int) = (libc::IPPROTO_IP, libc::IP_MTU_DISCOVER);
+    const V6: (libc::c_int, libc::c_int) = (libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER);
+    // The applicable option depends on the socket family: IPv4 sockets reject
+    // IPV6_MTU_DISCOVER with ENOTSUP, so setting both unconditionally would
+    // silently disable data GSO on every explicit IPv4 bind. Dual-stack IPv6
+    // sockets emit IPv4 for v4-mapped peers and accept both options.
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut salen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    if unsafe { libc::getsockname(fd, &mut storage as *mut _ as *mut libc::sockaddr, &mut salen) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let opts: &[(libc::c_int, libc::c_int)] =
+        if storage.ss_family as libc::c_int == libc::AF_INET { &[V4] } else { &[V6, V4] };
+    let mut prev = [0 as libc::c_int; 2];
+    for (i, (level, name)) in opts.iter().enumerate() {
         let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
         if unsafe {
             libc::getsockopt(
@@ -347,7 +358,7 @@ fn set_ip_mtu_discover_dont(fd: RawFd) -> io::Result<()> {
         }
     }
     let dont = libc::IP_PMTUDISC_DONT as libc::c_int;
-    for (i, (level, name)) in OPTS.iter().enumerate() {
+    for (i, (level, name)) in opts.iter().enumerate() {
         if unsafe {
             libc::setsockopt(
                 fd,
@@ -359,7 +370,7 @@ fn set_ip_mtu_discover_dont(fd: RawFd) -> io::Result<()> {
         } != 0
         {
             let err = io::Error::last_os_error();
-            for (level, name, val) in OPTS[..i].iter().zip(prev.iter()).map(|((l, n), v)| (*l, *n, *v)) {
+            for (level, name, val) in opts[..i].iter().zip(prev.iter()).map(|((l, n), v)| (*l, *n, *v)) {
                 unsafe {
                     libc::setsockopt(
                         fd,
@@ -611,6 +622,34 @@ mod tests {
             }
             Err(e) => println!("get_ip failed: {}", e),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mtu_discover_setup_matches_socket_family() {
+        use std::os::unix::io::AsRawFd;
+        // IPv4 sockets reject IPV6_MTU_DISCOVER; the setup must apply only the
+        // applicable family or data GSO would silently disable on IPv4 binds.
+        let v4 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        set_ip_mtu_discover_dont(v4.as_raw_fd()).expect("ipv4 socket setup");
+        let v6 = std::net::UdpSocket::bind("[::1]:0").unwrap();
+        set_ip_mtu_discover_dont(v6.as_raw_fd()).expect("ipv6 socket setup");
+        // The option must actually be in effect, not just accepted.
+        let mut val: libc::c_int = -1;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        assert_eq!(
+            unsafe {
+                libc::getsockopt(
+                    v4.as_raw_fd(),
+                    libc::IPPROTO_IP,
+                    libc::IP_MTU_DISCOVER,
+                    &mut val as *mut libc::c_int as *mut libc::c_void,
+                    &mut len,
+                )
+            },
+            0
+        );
+        assert_eq!(libc::IP_PMTUDISC_DONT as libc::c_int, val);
     }
 }
 

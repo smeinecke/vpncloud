@@ -388,4 +388,72 @@ mod tests {
         assert!(frame.len() > GSO_MAX_INNER);
         assert!(check_frame(&meta, &frame, false).is_err());
     }
+
+    #[test]
+    fn check_frame_rejection_matrix() {
+        let (meta, frame) = tcp_v4_frame(500, 3);
+        // IPv4 options are rejected
+        let mut opts = frame.clone();
+        opts[0] = 0x46;
+        assert!(check_frame(&meta, &opts, false).is_err());
+        // fragmented frames are rejected: MF set, then nonzero offset
+        let mut mf = frame.clone();
+        mf[6] = 0x20;
+        assert!(check_frame(&meta, &mf, false).is_err());
+        let mut fragoff = frame.clone();
+        fragoff[7] = 8;
+        assert!(check_frame(&meta, &fragoff, false).is_err());
+        // wrong IPv4 total length
+        let mut badlen = frame.clone();
+        badlen[3] ^= 1;
+        assert!(check_frame(&meta, &badlen, false).is_err());
+        // truncated below the smallest IP header
+        assert!(check_frame(&meta, &frame[..19], false).is_err());
+        // invalid IP version
+        let mut badver = frame.clone();
+        badver[0] = 0x55;
+        assert!(check_frame(&meta, &badver, false).is_err());
+        // wrong checksum start/offset
+        assert!(check_frame(&GsoMeta { csum_start: 0, ..meta }, &frame, false).is_err());
+        assert!(check_frame(&GsoMeta { csum_offset: 0, ..meta }, &frame, false).is_err());
+        // TCP data offset out of range
+        let mut baddoff = frame.clone();
+        baddoff[20 + 12] = 0x10;
+        assert!(check_frame(&meta, &baddoff, false).is_err());
+        // a single segment never forms an aggregate
+        let (meta1, frame1) = tcp_v4_frame(500, 1);
+        assert!(check_frame(&meta1, &frame1, false).is_err());
+        // over the segment count cap
+        let (meta_n, frame_n) = tcp_v4_frame(100, GSO_SPLIT_BUFS + 1);
+        assert!(check_frame(&meta_n, &frame_n, false).is_err());
+    }
+
+    #[test]
+    fn check_frame_mutated_never_panics() {
+        let (meta, frame) = tcp_v4_frame(500, 3);
+        let mut wire = vec![];
+        wire.extend_from_slice(&{
+            let mut b = [0u8; GSO_META_LEN];
+            meta.write(&mut b);
+            b
+        });
+        wire.extend_from_slice(&frame);
+        // every truncation
+        for len in 0..=wire.len().min(300) {
+            if let Some(m) = GsoMeta::read(&wire[..len]) {
+                let _ = check_frame(&m, &wire[GSO_META_LEN..len], true);
+                let _ = check_frame(&m, &wire[GSO_META_LEN..len], false);
+            }
+        }
+        // every single-byte flip in the first 64 bytes
+        for pos in 0..64 {
+            for bit in 0..8 {
+                let mut mutated = wire.clone();
+                mutated[pos] ^= 1 << bit;
+                let m = GsoMeta::read(&mutated).unwrap();
+                let _ = check_frame(&m, &mutated[GSO_META_LEN..], true);
+                let _ = check_frame(&m, &mutated[GSO_META_LEN..], false);
+            }
+        }
+    }
 }

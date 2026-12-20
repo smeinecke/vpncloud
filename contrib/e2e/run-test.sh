@@ -278,6 +278,34 @@ else
 fi
 killall_nodes
 
+# === Test 9b: DATA_GSO opt-out keeps traffic plain but flowing ===
+# One peer started with --no-data-gso does not advertise the feature, so
+# neither direction may aggregate - but split/plain delivery must keep
+# working under bulk traffic.
+N=$((N + 1))
+add_tun ns1 vpn5 10.10.0.1; add_tun ns2 vpn5 10.10.0.2
+start_node ns1 node1h --type tun --device vpn5 --ip 10.10.0.1/24 \
+    --listen $U1:$N --peer $U2:$N --password test123 --algorithm aes256 --no-port-forwarding --no-data-gso
+start_node ns2 node2h --type tun --device vpn5 --ip 10.10.0.2/24 \
+    --listen $U2:$N --peer $U1:$N --password test123 --algorithm aes256 --no-port-forwarding
+wait_ping ns1 10.10.0.2 || fail "gso-optout: ping failed"
+if ! grep -q "Enabled virtio-net offload" /node1h.log \
+    || ! grep -q "Enabled virtio-net offload" /node2h.log; then
+    echo "SKIP: gso-optout: kernel or tun device without virtio-net offload support"
+    RESULTS+=("SKIP  gso-optout: kernel without virtio-net offload support")
+else
+    ip netns exec ns2 iperf3 -s -1 -p 5203 >/dev/null 2>&1 &
+    sleep 1
+    ip netns exec ns1 iperf3 -c 10.10.0.2 -p 5203 -t 5 >/dev/null 2>&1
+    grep -q "Forwarding GSO aggregate" /node1h.log /node2h.log \
+        && fail "gso-optout: aggregates forwarded despite opt-out"
+    grep -q "Injecting GSO aggregate" /node1h.log /node2h.log \
+        && fail "gso-optout: aggregates injected despite opt-out"
+    wait_ping ns1 10.10.0.2 || fail "gso-optout: ping failed after bulk traffic"
+    record "gso-optout: no aggregation with one peer opted out, traffic unaffected"
+fi
+killall_nodes
+
 # === Test 10: throughput requirement ===
 N=$((N + 1))
 start_node ns1 node1f --type tun --device vpn4 --ip 10.9.0.1/24 \

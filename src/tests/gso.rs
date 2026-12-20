@@ -75,16 +75,25 @@ fn tcp_gso_frame(segments: usize) -> (GsoMeta, Vec<u8>) {
 fn tcp_gso_frame_to(dst: [u8; 4], segments: usize) -> (GsoMeta, Vec<u8>) {
     let gso_size = 500usize;
     let frame_len = 40 + gso_size * segments;
-    let mut f = vec![0u8; frame_len];
+    // position-dependent payload so segment content can be verified exactly
+    let mut f: Vec<u8> = (0..frame_len).map(|i| (i % 251) as u8).collect();
     f[0] = 0x45;
     f[2..4].copy_from_slice(&(frame_len as u16).to_be_bytes());
+    f[4] = 0;
+    f[5] = 0; // IP id 0
     f[6] = 0x40; // DF
+    f[7] = 0;
     f[8] = 64;
     f[9] = 6;
     f[12..16].copy_from_slice(&[10, 0, 0, 1]);
     f[16..20].copy_from_slice(&dst);
     fix_ip_checksum(&mut f[..20]);
+    f[20..22].copy_from_slice(&1234u16.to_be_bytes()); // src port
+    f[22..24].copy_from_slice(&4321u16.to_be_bytes()); // dst port
+    f[24..28].copy_from_slice(&4000u32.to_be_bytes()); // seq
+    f[28..32].copy_from_slice(&0u32.to_be_bytes()); // ack
     f[20 + 12] = 0x50; // TCP data offset 20
+    f[20 + 13] = 0x18; // PSH+ACK flags
     let seed = fold(sum16(&f[12..20]) + 6 + (frame_len - 20) as u32);
     f[20 + 16..20 + 18].copy_from_slice(&seed.to_be_bytes());
     let meta = GsoMeta {
@@ -185,19 +194,49 @@ fn gso_aggregate_split_for_legacy_peer() {
     assert_eq!(None, sim.pop_payload(node2));
 }
 
+/// Validates the full TCP checksum of a completed segment.
+fn tcp_checksum_valid(pkt: &[u8]) -> bool {
+    let transport_len = pkt.len() - 20;
+    let sum = sum16(&pkt[12..20]) + 6 + transport_len as u32 + sum16(&pkt[20..]);
+    fold(sum) == 0xffff
+}
+
+/// Validates the IPv4 header checksum.
+fn ip_checksum_valid(pkt: &[u8]) -> bool {
+    fold(sum16(&pkt[..20])) == 0xffff
+}
+
 #[test]
 fn gso_aggregate_split_when_inject_unsupported() {
     let mut sim = TunSimulator::new();
     // The receiving device is offload-capable but rejects injected
     // aggregates: the aggregate is split and the segments written plainly.
+    // The segments must be byte-correct kernel-style TCP segments, not just
+    // the right length.
     let (node1, node2) = connect_pair(&mut sim, true, true, false);
     let (meta, frame) = tcp_gso_frame(2);
-    sim.put_gso_frame(node1, meta, frame);
+    sim.put_gso_frame(node1, meta, frame.clone());
     sim.simulate_all_messages();
-    for _ in 0..2 {
+    for i in 0..2u32 {
         let pkt = sim.pop_payload(node2).expect("segment delivered");
-        assert_eq!(pkt.len(), 540);
+        assert_eq!(pkt.len(), 540, "segment {} length", i);
         assert_eq!(u16::from_be_bytes([pkt[2], pkt[3]]) as usize, 540);
+        // sequential IP ids, valid header checksum
+        assert_eq!(u16::from_be_bytes([pkt[4], pkt[5]]), i as u16);
+        assert!(ip_checksum_valid(&pkt), "segment {} ip checksum", i);
+        // advancing TCP sequence numbers, valid full checksum
+        assert_eq!(u32::from_be_bytes([pkt[24], pkt[25], pkt[26], pkt[27]]), 4000 + i * 500);
+        assert!(tcp_checksum_valid(&pkt), "segment {} tcp checksum", i);
+        // PSH only on the final segment
+        let flags = pkt[20 + 13];
+        if i == 0 {
+            assert_eq!(flags & 0x08, 0, "PSH must be cleared on non-final segments");
+        } else {
+            assert_eq!(flags & 0x08, 0x08, "PSH kept on the final segment");
+        }
+        // exact payload content at the right offset
+        let start = 40 + i as usize * 500;
+        assert_eq!(&pkt[40..], &frame[start..start + 500], "segment {} payload", i);
     }
     assert_eq!(None, sim.pop_payload(node2));
 }
@@ -539,4 +578,132 @@ fn gso_interleaved_drain_preserves_order() {
     assert_eq!(None, meta);
     assert_eq!(frame, p4);
     assert_eq!(None, sim.pop_outbound_frame(node2));
+}
+
+/// A UDP datagram with explicit ports, otherwise like `udp_packet`.
+fn udp_packet_ports(dst: [u8; 4], payload: &[u8], sport: u16, dport: u16) -> Vec<u8> {
+    let mut p = udp_packet(dst, payload);
+    p[20..22].copy_from_slice(&sport.to_be_bytes());
+    p[22..24].copy_from_slice(&dport.to_be_bytes());
+    p[26] = 0;
+    p[27] = 0;
+    let sum = sum16(&p[12..20]) + 17 + (8 + payload.len()) as u32 + sum16(&p[20..]);
+    let csum = !fold(sum);
+    p[26..28].copy_from_slice(&(if csum == 0 { 0xffff } else { csum }).to_be_bytes());
+    p
+}
+
+fn xorshift(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+/// Randomized interleavings of plain packets and superframes must produce
+/// exactly the output a simple reference model predicts: greedy same-flow
+/// merging inside each plain run, superframes as hard ordering barriers.
+#[test]
+fn gso_random_drain_matches_reference_model() {
+    let mut rng = 0x9e3779b97f4a7c15u64;
+    for round in 0..120 {
+        let mut sim = TunSimulator::new();
+        let (node1, node2) = connect_pair(&mut sim, true, true, true);
+        enum Item {
+            Udp(u8, Vec<u8>),
+            Gso(GsoMeta, Vec<u8>),
+        }
+        let nitems = 1 + (xorshift(&mut rng) % 10) as usize;
+        let mut items = Vec::new();
+        for k in 0..nitems {
+            match xorshift(&mut rng) % 5 {
+                0 | 1 => {
+                    let payload = vec![(k % 250) as u8; 400];
+                    items.push(Item::Udp(0, udp_packet([10, 0, 0, 2], &payload)));
+                }
+                2 | 3 => {
+                    let payload = vec![(k % 250) as u8; 400];
+                    items.push(Item::Udp(1, udp_packet_ports([10, 0, 0, 2], &payload, 5555, 6666)));
+                }
+                _ => {
+                    let (meta, frame) = tcp_gso_frame(2);
+                    items.push(Item::Gso(meta, frame));
+                }
+            }
+        }
+        // Reference model: superframes flush the plain run; within a run
+        // maximal same-flow groups of two or more merge into one aggregate.
+        enum Expect {
+            Plain(Vec<u8>),
+            UdpAgg(Vec<u8>, usize),
+            TcpAgg(Vec<u8>),
+        }
+        let mut expected: Vec<Expect> = Vec::new();
+        let mut idx = 0;
+        while idx < items.len() {
+            match &items[idx] {
+                Item::Gso(_, frame) => {
+                    expected.push(Expect::TcpAgg(frame.clone()));
+                    idx += 1;
+                }
+                Item::Udp(flow, _) => {
+                    let flow = *flow;
+                    let mut j = idx;
+                    let mut merged_payload: Vec<u8> = Vec::new();
+                    while j < items.len() {
+                        if let Item::Udp(f, pkt) = &items[j] {
+                            if *f == flow {
+                                merged_payload.extend_from_slice(&pkt[28..]);
+                                j += 1;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    if j - idx >= 2 {
+                        expected.push(Expect::UdpAgg(merged_payload, j - idx));
+                    } else {
+                        let Item::Udp(_, pkt) = &items[idx] else { unreachable!() };
+                        expected.push(Expect::Plain(pkt.clone()));
+                    }
+                    idx = j;
+                }
+            }
+        }
+        // feed everything into one drain
+        {
+            let d = sim.get_node(node1).device();
+            for item in &items {
+                match item {
+                    Item::Udp(_, pkt) => d.put_inbound(pkt.clone()),
+                    Item::Gso(meta, frame) => d.put_inbound_gso(*meta, frame.clone()),
+                }
+            }
+        }
+        sim.fire_device_event(node1);
+        sim.simulate_all_messages();
+        for (n, exp) in expected.iter().enumerate() {
+            let got = sim.pop_outbound_frame(node2).unwrap_or_else(|| panic!("round {} output {}", round, n));
+            match exp {
+                Expect::Plain(pkt) => {
+                    assert_eq!(None, got.0, "round {} output {} must be plain", round, n);
+                    assert_eq!(&got.1, pkt, "round {} output {} content", round, n);
+                }
+                Expect::UdpAgg(payload, count) => {
+                    let meta = got.0.unwrap_or_else(|| panic!("round {} output {} must carry metadata", round, n));
+                    assert_eq!(GSO_UDP_L4, meta.gso_type, "round {} output {}", round, n);
+                    assert_eq!(got.1.len(), 28 + payload.len(), "round {} output {} len for {} segments", round, n, count);
+                    assert_eq!(&got.1[28..], &payload[..], "round {} output {} payload", round, n);
+                }
+                Expect::TcpAgg(frame) => {
+                    let meta = got.0.unwrap_or_else(|| panic!("round {} output {} must carry metadata", round, n));
+                    assert_eq!(GSO_TCPV4, meta.gso_type, "round {} output {}", round, n);
+                    assert_eq!(&got.1, frame, "round {} output {} frame", round, n);
+                }
+            }
+        }
+        assert_eq!(None, sim.pop_outbound_frame(node2), "round {} extra output", round);
+    }
 }
