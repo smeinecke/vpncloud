@@ -92,6 +92,21 @@ read_stats() {
     grep "udpseg:" "$f" | tail -1
 }
 
+flood_uniform() {
+    ip netns exec ns1 iperf3 -c 10.0.0.2 -p 5201 -u -b 0 -l 1400 -t "$FLOOD_TIME" >/dev/null 2>&1
+}
+
+flood_mixed() {
+    ip netns exec ns1 iperf3 -c 10.0.0.2 -p 5201 -u -b 0 -l 1400 -t "$FLOOD_TIME" >/dev/null 2>&1 &
+    local c1=$!
+    ip netns exec ns1 iperf3 -c 10.0.0.2 -p 5202 -u -b 0 -l 700 -t "$FLOOD_TIME" >/dev/null 2>&1
+    wait "$c1"
+}
+
+flood_tcp() {
+    ip netns exec ns1 iperf3 -c 10.0.0.2 -p 5201 -t "$FLOOD_TIME" >/dev/null 2>&1
+}
+
 scenario() {
     local name=$1 a1=$2 a2=$3 flood=$4
     echo "=== $name: flooding ${FLOOD_TIME}s (stats write at 60s) ==="
@@ -102,7 +117,7 @@ scenario() {
     local srv=$!
     ip netns exec ns2 iperf3 -s -p 5202 >/dev/null 2>&1 &
     local srv2=$!
-    eval "$flood"
+    "$flood"
     kill $srv $srv2 2>/dev/null
     echo "--- $name node1 (forwarder) udpseg:"
     read_stats 1
@@ -113,16 +128,9 @@ scenario() {
 
 setup_underlay || fail "underlay setup failed"
 
-FLOOD_UNIFORM='ip netns exec ns1 iperf3 -c 10.0.0.2 -p 5201 -u -b 0 -l 1400 -t '"$FLOOD_TIME"' >/dev/null 2>&1'
-FLOOD_MIXED='ip netns exec ns1 iperf3 -c 10.0.0.2 -p 5201 -u -b 0 -l 1400 -t '"$FLOOD_TIME"' >/dev/null 2>&1 &
-    ip netns exec ns1 iperf3 -c 10.0.0.2 -p 5202 -u -b 0 -l 700 -t '"$FLOOD_TIME"' >/dev/null 2>&1
-    wait'
-
-FLOOD_TCP='ip netns exec ns1 iperf3 -c 10.0.0.2 -p 5201 -t '"$FLOOD_TIME"' >/dev/null 2>&1'
-
-scenario legacy "--no-data-gso" "--no-data-gso" "$FLOOD_UNIFORM"
-scenario normal "" "" "$FLOOD_UNIFORM"
-scenario mixed "" "" "$FLOOD_MIXED"
-scenario legacy-tcp "--no-data-gso" "--no-data-gso" "$FLOOD_TCP"
+scenario legacy "--no-data-gso" "--no-data-gso" flood_uniform
+scenario normal "" "" flood_uniform
+scenario mixed "" "" flood_mixed
+scenario legacy-tcp "--no-data-gso" "--no-data-gso" flood_tcp
 
 echo "DONE"
