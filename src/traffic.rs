@@ -129,6 +129,10 @@ pub struct PathCounters {
     pub udpseg_eligible_bytes: u64,
     /// Run lengths observed: exactly 2, 3, 4, 5 to 8, and 9 or more.
     pub udpseg_run_lengths: [u64; 5],
+    /// Combined segmented sends submitted to the socket.
+    pub udpseg_gso_sends: u64,
+    /// Datagrams carried in combined segmented sends.
+    pub udpseg_gso_segments: u64,
     /// Superframes forwarded whole to at least one capable peer.
     pub gso_fwd_whole: u64,
     /// Superframes software-split because at least one destination is legacy.
@@ -368,7 +372,7 @@ impl TrafficStats {
         writeln!(out, "  send: {{ datagrams: {}, short: {} }}", p.send_datagrams, p.send_short)?;
         writeln!(
             out,
-            "  udpseg: {{ data_datagrams: {}, data_bytes: {}, eligible_datagrams: {}, eligible_bytes: {}, runs: {{ len2: {}, len3: {}, len4: {}, len5to8: {}, len9plus: {} }} }}",
+            "  udpseg: {{ data_datagrams: {}, data_bytes: {}, eligible_datagrams: {}, eligible_bytes: {}, runs: {{ len2: {}, len3: {}, len4: {}, len5to8: {}, len9plus: {} }}, gso_sends: {}, gso_segments: {} }}",
             p.udpseg_data_datagrams,
             p.udpseg_data_bytes,
             p.udpseg_eligible_datagrams,
@@ -377,7 +381,9 @@ impl TrafficStats {
             p.udpseg_run_lengths[1],
             p.udpseg_run_lengths[2],
             p.udpseg_run_lengths[3],
-            p.udpseg_run_lengths[4]
+            p.udpseg_run_lengths[4],
+            p.udpseg_gso_sends,
+            p.udpseg_gso_segments
         )?;
         writeln!(
             out,
