@@ -24,11 +24,14 @@ peers:
   - REMOTE_HOST:PORT
 ```
 
-For more information, please see the [Website](https://vpncloud.ddswd.de) or the [Discussions group](https://github.com/dswd/vpncloud/discussions).
+Documentation lives in the man page ([vpncloud.adoc](vpncloud.adoc), `man vpncloud` when installed); questions and bug reports go to the [issue tracker](https://github.com/smeinecke/vpncloud/issues).
 
 ### Credits
 VpnCloud was originally created by [Dennis Schwerdel](https://github.com/dswd) at [dswd/vpncloud](https://github.com/dswd/vpncloud).
-This fork continues maintenance and development on top of his work.
+This repository is an independent fork: it is maintained separately, has
+diverged significantly in features and wire protocol extensions, and is
+not affiliated with the upstream project. Credit for the original design
+and implementation remains with Dennis.
 
 
 ### Project Status
@@ -38,20 +41,40 @@ somewhat stable state. VpnCloud features the following functionality:
 * Automatic peer-to-peer meshing, no central servers
 * Automatic reconnecting when connections are lost
 * Connecting hundreds of nodes with the VPN
-* High throughput and low additional latency (see [performance page](https://vpncloud.ddswd.de/features/performance))
+* High throughput and low additional latency, using kernel offload where available: virtio-net superframes on TUN devices, negotiated payload aggregation between capable peers, and UDP_SEGMENT batched sending
 * Creating virtual network interfaces based on Ethernet (TAP) and IP (TUN)
 * Strong end-to-end encryption using Curve25519 key pairs and AES methods
 * Support for different forwarding/routing behaviors (Hub, Switch, Router)
 * NAT and firewall traversal using hole punching
+* Multiple addresses per peer with priority-ordered failover
+* Hardened daemon process: privilege drop, optional seccomp syscall filtering, bounded queues throughout
 * Automatic port forwarding via UPnP
-* Websocket proxy mode for restrictive environments
+* Websocket transport for restrictive environments: nodes can accept websocket connections natively or connect through a separate websocket proxy
 * Support for tunneled VLans (TAP devices)
-* Support for publishing [beacons](https://vpncloud.ddswd.de/docs/beacons) to help nodes find each others
+* Support for publishing beacons to help nodes find each other (see the man page)
 * Support for statsd monitoring
 * Low memory footprint
 * Single binary, no dependencies, no kernel module
 
 ### Installing
+
+#### Debian and Ubuntu packages
+
+This fork publishes its own APT repository for Debian (`stretch`, `buster`,
+`bullseye`, `bookworm`, `trixie`) and Ubuntu (`jammy`, `noble`) on the
+architectures `amd64`, `i386`, `armel`, `armhf` and `arm64`:
+
+```sh
+apt-get install gpg curl
+curl -sL https://smeinecke.github.io/vpncloud/public.gpg | gpg --dearmor -o /usr/share/keyrings/vpncloud.gpg
+echo "deb [signed-by=/usr/share/keyrings/vpncloud.gpg] https://smeinecke.github.io/vpncloud/repo bookworm main" > /etc/apt/sources.list.d/vpncloud.list
+apt-get update
+apt-get install vpncloud
+```
+
+Replace `bookworm` with the codename of your distribution release. RPM
+packages and statically linked binaries for all supported architectures are
+attached to the [GitHub releases](https://github.com/smeinecke/vpncloud/releases).
 
 #### Compiling from source
 Prerequisites: Git, [Cargo](https://www.rust-lang.org/install.html), asciidoctor
@@ -75,7 +98,7 @@ Besides the unit and simulation tests (`cargo test`), the repository contains:
   cargo bench --bench perf_gate                 # compare and gate
   ```
   `PERF_BASELINE` selects an alternate baseline file and `PERF_TOLERANCE_PCT` the allowed regression in percent (default 60). Criterion micro-benchmarks are in `benches/criterion.rs`.
-* **Fuzzing** (`fuzz/`): seven `cargo-fuzz` targets covering parsers, messages, beacons, config and decryption:
+* **Fuzzing** (`fuzz/`): eight `cargo-fuzz` targets covering parsers, messages, beacons, config, decryption and the GSO datapath:
   ```sh
   cargo +nightly fuzz list
   cargo +nightly fuzz run payload -- -max_total_time=600
@@ -83,7 +106,11 @@ Besides the unit and simulation tests (`cargo test`), the repository contains:
 
 
 #### Cross-Compiling & packaging
-Please see the [builder folder](builder).
+Packaging and cross builds run through the docker actions in
+[`.github/actions`](.github/actions) (debs, rpms and static musl binaries
+for five architectures); the release workflow in
+[`.github/workflows/release.yml`](.github/workflows/release.yml) builds,
+smoke-tests and publishes them.
 
 
 ### Contributions welcome

@@ -1,10 +1,39 @@
-vpncloud (2.4.2) stable; urgency=medium
+vpncloud (2.4.3) stable; urgency=medium
 
  * [added] Negotiated DATA_GSO payload aggregation: peers advertising the
    new feature bit carry kernel GSO superframes and merged same-flow UDP
    datagrams of up to 16000 bytes as one wire datagram on encrypted
    sessions over direct UDP sockets; the --no-data-gso flag and the
    data-gso config option opt out
+ * [added] UDP_SEGMENT batched sending on Linux: runs of datagrams
+   to one peer leave as a single kernel-segmented send, cutting system
+   CPU per delivered byte by 27-40 percent and raising forwarding
+   throughput in measurements on x86-64 and aarch64; falls back
+   transparently where the kernel or the path MTU does not support it
+ * [added] Native websocket listen: nodes accept websocket peers without
+   a separate ws-proxy process via -l ws://0.0.0.0:3210 (or [::]/*, or
+   the ws-listen:// scheme)
+ * [added] A peer can have multiple addresses tried in priority order,
+   falling back while no address is connected and returning to the
+   preferred address after it recovers
+ * [added] Linux TUN devices enable virtio-net offload: one device read
+   returns a GSO superframe, the event loop drains the queue per wakeup
+   and devices are non-blocking with tail-drop instead of stalls
+ * [added] socket-buffer-size option to raise the UDP receive/send
+   buffers above the kernel default
+ * [added] seccomp syscall blacklist on Linux once initialization is
+   done; opt out with --no-seccomp
+ * [fixed] Prefer recently refreshed claims when equal-length claims
+   compete and gossip node info promptly when peers connect - restarted
+   nodes win their claims back immediately and mesh propagation after a
+   join takes seconds per hop
+ * [changed] Reduced memory footprint: the split-buffer pool is
+   allocated on first use instead of at startup
+
+ -- Stefan Meinecke <meinecke@greensec.de>  Sun, 20 Dec 2026 18:30:09 +0100
+
+vpncloud (2.4.2) stable; urgency=medium
+
  * [fixed] Exit nonzero when the websocket proxy connection is lost
    instead of stalling as a CLOSE-WAIT zombie; the websocket socket is
    nonblocking so control frames cannot stall the event loop, TCP
