@@ -754,3 +754,36 @@ fn gso_path_counters_reflect_drain_activity() {
     assert!(receiver.inject_whole + receiver.inject_split >= 1, "aggregate delivered at the write");
     assert!(receiver.dev_write_frames >= 2, "merged datagram and aggregate written to the device");
 }
+
+#[test]
+fn split_segments_drain_past_iteration_cap() {
+    // A device-level split produces segments that exist only in userspace;
+    // level-triggered epoll cannot wake for them, so they must all drain
+    // within the same device event even when they outnumber the iteration
+    // cap. 100 segments against a cap of 64.
+    let mut sim = TunSimulator::new();
+    let (node1, node2) = connect_pair(&mut sim, true, true, true);
+    // Distinct destination ports keep the segments out of the userspace
+    // merge so each must drain individually.
+    let segments: Vec<Vec<u8>> = (0u16..100)
+        .map(|i| {
+            let mut seg = udp_packet([10, 0, 0, 2], &i.to_be_bytes());
+            seg[22..24].copy_from_slice(&(4000u16 + i).to_be_bytes());
+            seg[26] = 0;
+            seg[27] = 0;
+            let ulen = seg.len() - 20;
+            let sum = sum16(&seg[12..20]) + 17 + ulen as u32 + sum16(&seg[20..]);
+            let csum = !fold(sum);
+            seg[26..28].copy_from_slice(&(if csum == 0 { 0xffff } else { csum }).to_be_bytes());
+            seg
+        })
+        .collect();
+    sim.get_node(node1).device().put_inbound_split(segments.clone());
+    sim.fire_device_event(node1);
+    sim.simulate_all_messages();
+    for (i, seg) in segments.iter().enumerate() {
+        let written = sim.pop_payload(node2).unwrap_or_else(|| panic!("segment {} missing", i));
+        assert_eq!(&written, seg, "segment {} corrupted or reordered", i);
+    }
+    assert!(sim.pop_payload(node2).is_none(), "extra frame delivered");
+}

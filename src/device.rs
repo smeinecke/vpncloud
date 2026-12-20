@@ -184,6 +184,13 @@ pub trait Device: AsRawFd {
         Ok(FrameWrite::Unsupported)
     }
 
+    /// Whether undelivered split segments are still buffered in userspace.
+    /// They must drain before the event loop sleeps: epoll is level-triggered
+    /// on kernel data and cannot wake for memory the kernel never sees.
+    fn split_pending(&self) -> bool {
+        false
+    }
+
     fn get_ip(&self) -> Result<Ipv4Addr, Error>;
 }
 
@@ -229,13 +236,27 @@ struct OffloadState {
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 impl OffloadState {
     fn new(uso: bool) -> Self {
-        Self {
-            batch: vec![vec![0u8; GSO_SPLIT_BUF_SIZE]; GSO_SPLIT_BUFS],
-            sizes: vec![0usize; GSO_SPLIT_BUFS],
-            next: 0,
-            end: 0,
-            uso,
+        // The split slots stay unallocated until the first frame actually
+        // needs splitting: valid in-subset superframes are forwarded whole,
+        // so on most nodes the 2 MiB pool would never be touched.
+        Self { batch: Vec::new(), sizes: Vec::new(), next: 0, end: 0, uso }
+    }
+
+    /// Allocates the split slots on first use. The first allocation happens
+    /// at most once per daemon and outside the steady state, so the one-time
+    /// zeroing cost is acceptable even on slow boards.
+    fn ensure_batch(&mut self) {
+        if self.batch.is_empty() {
+            self.batch = vec![vec![0u8; GSO_SPLIT_BUF_SIZE]; GSO_SPLIT_BUFS];
+            self.sizes = vec![0usize; GSO_SPLIT_BUFS];
         }
+    }
+
+    /// Whether undelivered split segments are still buffered in userspace.
+    /// They must drain before the event loop sleeps: epoll is level-triggered
+    /// on kernel data and cannot wake for memory the kernel never sees.
+    fn split_pending(&self) -> bool {
+        self.next < self.end
     }
 }
 
@@ -602,6 +623,7 @@ impl Device for TunTapDevice {
             }
             // GSO superframe: split into the scratch buffers and publish the
             // index range; the loop above hands the segments out.
+            state.ensure_batch();
             let segments = {
                 let frame = &mut buffers[n].buffer()[..frame_len];
                 tun_rs::DeviceImpl::handle_virtio_read(hdr, frame, &mut state.batch, &mut state.sizes, 0)
@@ -624,6 +646,11 @@ impl Device for TunTapDevice {
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     fn offload_capable(&self) -> bool {
         self.offload_state.is_some()
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    fn split_pending(&self) -> bool {
+        self.offload_state.as_ref().is_some_and(OffloadState::split_pending)
     }
 
     /// Reads one frame with its virtio-net metadata: `Plain` for ordinary
@@ -705,6 +732,7 @@ impl Device for TunTapDevice {
                     Err(e) => debug!("Kernel GSO frame failed the wire checks, splitting instead: {}", e),
                 }
             }
+            state.ensure_batch();
             let segments = {
                 let frame = &mut buffer.buffer()[..frame_len];
                 tun_rs::DeviceImpl::handle_virtio_read(hdr, frame, &mut state.batch, &mut state.sizes, 0)
@@ -880,11 +908,15 @@ fn read_gso_limit(ifname: &str, key: &str) -> Option<usize> {
 enum MockFrame {
     Plain(Vec<u8>, Option<(u16, u16)>),
     Gso(GsoMeta, Vec<u8>),
+    /// A superframe the device cannot forward whole; like the real split
+    /// path its segments come out one per read as ordinary packets.
+    Split(Vec<Vec<u8>>),
 }
 
 pub struct MockDevice {
     inbound: VecDeque<MockFrame>,
     outbound: VecDeque<(Option<GsoMeta>, Vec<u8>)>,
+    split_range: VecDeque<Vec<u8>>,
     offload: bool,
     inject_ok: bool,
 }
@@ -908,6 +940,13 @@ impl MockDevice {
     /// enabled.
     pub fn put_inbound_gso(&mut self, meta: GsoMeta, data: Vec<u8>) {
         self.inbound.push_back(MockFrame::Gso(meta, data))
+    }
+
+    /// Queues a superframe the device splits on the spot: the segments are
+    /// delivered one per read as ordinary packets, emulating the kernel
+    /// split fallback of a real TUN device.
+    pub fn put_inbound_split(&mut self, segments: Vec<Vec<u8>>) {
+        self.inbound.push_back(MockFrame::Split(segments))
     }
 
     pub fn pop_outbound(&mut self) -> Option<Vec<u8>> {
@@ -935,6 +974,29 @@ impl MockDevice {
     }
 }
 
+impl MockDevice {
+    /// Pops the next deliverable frame: pending split segments first (they
+    /// are ordinary packets once split), then queued frames, expanding a
+    /// split superframe into its first segment plus a pending range like
+    /// the real device split does.
+    fn pop_deliverable(&mut self) -> Option<MockFrame> {
+        if let Some(seg) = self.split_range.pop_front() {
+            return Some(MockFrame::Plain(seg, None));
+        }
+        match self.inbound.pop_front() {
+            Some(MockFrame::Split(mut segments)) => {
+                if segments.is_empty() {
+                    return None;
+                }
+                let first = segments.remove(0);
+                self.split_range.extend(segments);
+                Some(MockFrame::Plain(first, None))
+            }
+            other => other,
+        }
+    }
+}
+
 impl Device for MockDevice {
     fn get_type(&self) -> Type {
         Type::Tun
@@ -945,17 +1007,15 @@ impl Device for MockDevice {
     }
 
     fn read(&mut self, buffer: &mut MsgBuffer) -> Result<(), Error> {
-        if let Some(frame) = self.inbound.pop_front() {
-            let data = match frame {
-                MockFrame::Plain(data, _) | MockFrame::Gso(_, data) => data,
-            };
-            buffer.clear();
-            buffer.set_length(data.len());
-            buffer.message_mut().copy_from_slice(&data);
-            Ok(())
-        } else {
-            Err(Error::Device("empty"))
-        }
+        let data = match self.pop_deliverable() {
+            Some(MockFrame::Plain(data, _)) | Some(MockFrame::Gso(_, data)) => data,
+            Some(MockFrame::Split(_)) => unreachable!("split frames expand in pop_deliverable"),
+            None => return Err(Error::Device("empty")),
+        };
+        buffer.clear();
+        buffer.set_length(data.len());
+        buffer.message_mut().copy_from_slice(&data);
+        Ok(())
     }
 
     fn write(&mut self, buffer: &mut MsgBuffer) -> Result<(), Error> {
@@ -971,21 +1031,28 @@ impl Device for MockDevice {
         if !self.offload {
             return Ok(FrameRead::Unsupported);
         }
-        match self.inbound.pop_front() {
-            Some(MockFrame::Plain(data, partial)) => {
-                buffer.clear();
+        let frame = match self.pop_deliverable() {
+            Some(frame) => frame,
+            None => return Ok(FrameRead::Blocked),
+        };
+        buffer.clear();
+        match frame {
+            MockFrame::Plain(data, partial) => {
                 buffer.set_length(data.len());
                 buffer.message_mut().copy_from_slice(&data);
                 Ok(FrameRead::Plain(partial))
             }
-            Some(MockFrame::Gso(meta, data)) => {
-                buffer.clear();
+            MockFrame::Gso(meta, data) => {
                 buffer.set_length(data.len());
                 buffer.message_mut().copy_from_slice(&data);
                 Ok(FrameRead::Gso(meta))
             }
-            None => Ok(FrameRead::Blocked),
+            MockFrame::Split(_) => unreachable!("split frames expand in pop_deliverable"),
         }
+    }
+
+    fn split_pending(&self) -> bool {
+        !self.split_range.is_empty()
     }
 
     fn write_frame(&mut self, buffer: &mut MsgBuffer, meta: &GsoMeta) -> Result<FrameWrite, Error> {
@@ -1006,6 +1073,7 @@ impl Default for MockDevice {
         Self {
             outbound: VecDeque::with_capacity(10),
             inbound: VecDeque::with_capacity(10),
+            split_range: VecDeque::new(),
             offload: false,
             inject_ok: false,
         }

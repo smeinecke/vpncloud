@@ -1712,7 +1712,13 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
         let mut partials: [Option<(u16, u16)>; RECV_BATCH_SIZE] = [None; RECV_BATCH_SIZE];
         loop {
             iterations += 1;
-            if iterations > 64 {
+            // The cap bounds kernel-input consumption so the socket side is
+            // not starved, but it must not strand undelivered split segments:
+            // they exist only in userspace and level-triggered epoll cannot
+            // wake us for them. While a split range is pending, read_frame
+            // drains it without new kernel reads, so continuing past the cap
+            // does bounded mandatory work.
+            if iterations > 64 && !self.device.split_pending() {
                 break;
             }
             match self.device.read_frame(&mut buffers[run]) {
