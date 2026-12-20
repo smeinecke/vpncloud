@@ -40,3 +40,49 @@ jobs:
         if: steps.bench_base.outputs.skip == 'true'
         continue-on-error: true
         run: cargo bench --bench perf_gate
+
+  perf-arm:
+    name: Performance regression gate (arm64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Record CPU evidence
+        run: |
+          echo "== /proc/cpuinfo =="
+          grep -E "CPU implementer|CPU part|Features|model name" /proc/cpuinfo | sort -u | head -6 || true
+          echo "== online CPUs: $(nproc) =="
+          echo "== clocks =="
+          for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq; do
+            [ -r "$f" ] && echo "$f: $(cat "$f")"
+          done | head -8 || true
+      - name: Resolve base ref
+        id: base
+        run: |
+          ref="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if ! git cat-file -e "$ref" 2>/dev/null; then
+            ref="HEAD~1"
+            echo "event base not reachable, falling back to $ref" >&2
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - name: Bench base commit
+        id: bench_base
+        run: |
+          git worktree add /tmp/base "${{ steps.base.outputs.ref }}"
+          cd /tmp/base
+          if grep -q 'perf_gate' Cargo.toml 2>/dev/null; then
+            PERF_UPDATE=1 PERF_BASELINE=/tmp/base-arm.txt cargo bench --bench perf_gate
+          else
+            echo "base commit has no perf_gate target - skipping comparison" >&2
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Compare head against base
+        if: steps.bench_base.outputs.skip != 'true'
+        run: |
+          PERF_BASELINE=/tmp/base-arm.txt PERF_TOLERANCE_PCT=60 cargo bench --bench perf_gate
+      - name: Run gate against checked-in baseline
+        if: steps.bench_base.outputs.skip == 'true'
+        continue-on-error: true
+        run: cargo bench --bench perf_gate
