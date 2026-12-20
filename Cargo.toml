@@ -1,11 +1,11 @@
 [package]
 name = "vpncloud"
-version = "2.4.2"
+version = "2.4.3"
 authors = ["Dennis Schwerdel <schwerdel@googlemail.com>"]
 license = "GPL-3.0"
 description = "Peer-to-peer VPN"
-homepage = "https://vpncloud.ddswd.de"
-repository = "https://github.com/dswd/vpncloud"
+homepage = "https://github.com/smeinecke/vpncloud"
+repository = "https://github.com/smeinecke/vpncloud"
 keywords = ["vpn", "p2p", "tun", "tap", "network"]
 readme = "README.md"
 edition = "2021"

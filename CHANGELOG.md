@@ -2,8 +2,12 @@
 
 This project follows [semantic versioning](http://semver.org).
 
-### UNRELEASED
+### v2.4.3 (2026-12-20)
 
+- [added] Negotiated DATA_GSO payload aggregation: peers advertising the feature bit carry kernel GSO superframes and merged same-flow UDP datagrams of up to 16000 bytes as one wire datagram on encrypted sessions over direct UDP sockets. Opt out with `--no-data-gso` / `data-gso` - relevant on lossy or fragment-filtering underlays since a maximum-size aggregate crosses the network as about eleven IP fragments and losing any one of them loses the whole datagram
+- [added] UDP_SEGMENT batched sending on Linux: maximal runs of same-peer equal-length datagrams in the send stage leave as one kernel-segmented datagram instead of N individual sends. Measured on real kernels: system CPU per delivered byte down 27-40 percent, UDP forwarding throughput up 58 percent on x86-64 and TCP forwarding throughput up 48 percent on aarch64, latency under load halved. Receiver-transparent, so no negotiation is needed; falls back to plain sends on kernels without support (pre-4.18) and for datagrams too large to fit the path MTU unfragmented
+- [added] Low-cost packet-path counters in the stats output: frame size distribution, merge scan hit rates, batch fill, split reasons, injection accounting and UDP_SEGMENT run statistics, so future optimization work can measure instead of guess
+- [changed] Reduced memory footprint: the 2 MiB split-buffer pool is allocated lazily on first use instead of at startup, which matters on small ARM boards
 - [added] `socket-buffer-size` option (`--socket-buffer-size` / `socket_buffer_size` in the config file) to raise the UDP receive/send buffers above the kernel default - helps forwarding nodes absorb bursts; the effective size is logged and clamped values produce a warning (#39)
 - [added] Linux TUN devices enable virtio-net offload (TSO/USO): one device read now returns a GSO superframe that is split into individual packets in userspace, and the device event loop drains the queue per wakeup instead of reading one packet per wakeup. Devices are non-blocking now and a full device queue tail-drops outbound packets instead of stalling the event loop. Falls back to a plain device where the kernel lacks offload support or the device type is TAP (#38)
 - [added] Nodes can listen for websocket peers natively without a separate ws-proxy process: `-l ws://0.0.0.0:3210` (or `[::]`/`*`, or the explicit `ws-listen://addr:port` scheme) accepts incoming ws connections and peers can connect with `-c ws://addr:port`. Inbound and per-connection queues are bounded and each connection runs on its own thread, so stalled peers cannot block the event loop or exhaust memory (#40)
