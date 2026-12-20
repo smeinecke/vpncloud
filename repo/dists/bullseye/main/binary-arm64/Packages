@@ -1,17 +1,17 @@
 Package: vpncloud
-Version: 2.4.2-1
+Version: 2.4.3-1
 Architecture: arm64
-Homepage: https://vpncloud.ddswd.de
+Homepage: https://github.com/smeinecke/vpncloud
 Maintainer: Dennis Schwerdel <schwerdel@googlemail.com>
-Installed-Size: 3616
+Installed-Size: 4018
 Depends: libc6 (>= 2.23), libgcc1 (>= 1:6.0.1)
 Priority: optional
 Section: net
-Filename: pool/main/v/vpncloud/vpncloud_2.4.2-1_arm64.deb
-Size: 1200540
-SHA256: 2cffd04d1ee9bbd8a2e59d849196100328af84a37cc8d031ff57ec63169ad81c
-SHA1: effa5ce54002ceb5b286a947774c3d97d4ac0a84
-MD5sum: 1a1a6fb2b55290bfebd4a2ad08ba3d3c
+Filename: pool/main/v/vpncloud/vpncloud_2.4.3-1_arm64.deb
+Size: 1306992
+SHA256: 00de14173fb9c5d0e54ba5c0b397c83fa3e902011427c06169c3bd7600c1458c
+SHA1: db60369dacc2f5ef30a54bda1a545ebbaa832b76
+MD5sum: e84038fe0bdd9350bc20fff776b5e685
 Description: Peer-to-peer VPN
  VpnCloud is a high performance peer-to-peer mesh VPN over UDP supporting strong
  encryption,
