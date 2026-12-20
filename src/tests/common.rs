@@ -227,6 +227,13 @@ impl<P: Protocol> Simulator<P> {
     pub fn put_gso_frame(&mut self, addr: SocketAddr, meta: crate::gso::GsoMeta, data: Vec<u8>) {
         let node = self.nodes.get_mut(&addr).unwrap();
         node.device().put_inbound_gso(meta, data);
+        self.fire_device_event(addr);
+    }
+
+    /// Triggers one device event on frames already queued on the device.
+    #[cfg(target_os = "linux")]
+    pub fn fire_device_event(&mut self, addr: SocketAddr) {
+        let node = self.nodes.get_mut(&addr).unwrap();
         DebugLogger::set_node(node.get_num());
         node.trigger_device_event();
         DebugLogger::set_node(0);

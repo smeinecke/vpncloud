@@ -1198,7 +1198,10 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             }
         };
         let (capable, legacy) = self.partition_dests(&dest);
-        if capable.len() == 1 {
+        if capable.len() == 1 && legacy.is_empty() {
+            // Pure unicast: prepend in place, no copy. The in-place mutation
+            // is only safe because nothing reads `data` afterwards - with
+            // legacy destinations the split below still needs the bare frame.
             debug!("Forwarding GSO aggregate of {} bytes as {} segments", data.len(), nseg);
             let addr = capable[0];
             if let Err(e) = self.send_data_gso(addr, meta, data) {
@@ -1661,7 +1664,7 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
         let mut run = 0usize;
         let mut superframes = 0usize;
         let mut iterations = 0usize;
-        let mut partials = [None; 16];
+        let mut partials: [Option<(u16, u16)>; RECV_BATCH_SIZE] = [None; RECV_BATCH_SIZE];
         loop {
             iterations += 1;
             if iterations > 64 {
@@ -1675,16 +1678,19 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
                     if run == buffers.len() {
                         self.forward_plain_run(&mut buffers[..run], &mut partials[..run]);
                         run = 0;
-                        partials = [None; 16];
+                        partials = [None; RECV_BATCH_SIZE];
                     }
                 }
                 Ok(FrameRead::Gso(meta)) => {
+                    // The superframe sits in buffers[frame_at]; flushing the
+                    // plain run must not make us lose track of that index.
+                    let frame_at = run;
                     if run > 0 {
                         self.forward_plain_run(&mut buffers[..run], &mut partials[..run]);
                         run = 0;
-                        partials = [None; 16];
+                        partials = [None; RECV_BATCH_SIZE];
                     }
-                    self.forward_gso_frame(meta, &mut buffers[run]);
+                    self.forward_gso_frame(meta, &mut buffers[frame_at]);
                     superframes += 1;
                     if superframes >= 8 {
                         break;

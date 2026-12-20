@@ -66,9 +66,13 @@ fn udp_packet(dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
     p
 }
 
-/// A TCPv4 superframe 10.0.0.1 -> 10.0.0.2 of `segments` segments, as the
+/// A TCPv4 superframe 10.0.0.1 -> `dst` of `segments` segments, as the
 /// kernel would report it (NEEDS_CSUM with the pseudo-header seed).
 fn tcp_gso_frame(segments: usize) -> (GsoMeta, Vec<u8>) {
+    tcp_gso_frame_to([10, 0, 0, 2], segments)
+}
+
+fn tcp_gso_frame_to(dst: [u8; 4], segments: usize) -> (GsoMeta, Vec<u8>) {
     let gso_size = 500usize;
     let frame_len = 40 + gso_size * segments;
     let mut f = vec![0u8; frame_len];
@@ -78,7 +82,7 @@ fn tcp_gso_frame(segments: usize) -> (GsoMeta, Vec<u8>) {
     f[8] = 64;
     f[9] = 6;
     f[12..16].copy_from_slice(&[10, 0, 0, 1]);
-    f[16..20].copy_from_slice(&[10, 0, 0, 2]);
+    f[16..20].copy_from_slice(&dst);
     fix_ip_checksum(&mut f[..20]);
     f[20 + 12] = 0x50; // TCP data offset 20
     let seed = fold(sum16(&f[12..20]) + 6 + (frame_len - 20) as u32);
@@ -318,4 +322,75 @@ fn gso_plain_session_gets_no_aggregates() {
     for _ in 0..2 {
         assert_eq!(Some(540), sim.pop_payload(node2).map(|p| p.len()));
     }
+}
+#[test]
+fn gso_frame_after_plain_packets_in_one_drain() {
+    // Regression: the superframe is read into the next free run slot; after
+    // the preceding plain packets are flushed the slot index resets to zero,
+    // so forwarding must reference the slot the frame was actually read into.
+    let mut sim = TunSimulator::new();
+    let (node1, node2) = connect_pair(&mut sim, true, true, true);
+    let p1 = udp_packet([10, 0, 0, 2], &[0x11; 100]);
+    let p2 = udp_packet([10, 0, 0, 2], &[0x22; 100]);
+    let (meta, frame) = tcp_gso_frame(2);
+    {
+        let d = sim.get_node(node1).device();
+        d.put_inbound(p1);
+        d.put_inbound(p2);
+        d.put_inbound_gso(meta, frame.clone());
+    }
+    sim.fire_device_event(node1);
+    sim.simulate_all_messages();
+    // The plain run merges into one UDP_L4 aggregate, delivered first.
+    let (m, f) = sim.pop_outbound_frame(node2).expect("merged aggregate");
+    assert_eq!(m.expect("UDP_L4 metadata").gso_type, GSO_UDP_L4);
+    assert_eq!(f.len(), 228);
+    // The superframe must be forwarded intact, not the overwritten first
+    // plain packet.
+    let (m, f) = sim.pop_outbound_frame(node2).expect("tcp aggregate");
+    assert_eq!(m.expect("TCPV4 metadata").gso_type, GSO_TCPV4);
+    assert_eq!(f, frame);
+}
+
+#[test]
+fn gso_broadcast_single_capable_peer_plus_legacy() {
+    // Regression: a broadcast with exactly one capable peer uses the
+    // in-place send only when no legacy peer still needs the bare frame.
+    // Otherwise the prepended wire metadata corrupts the split input.
+    let mut sim = TunSimulator::new();
+    let node1 = sim.add_node(
+        false,
+        &Config { mode: Mode::Switch, ..tun_config("10.0.0.1/32") },
+    );
+    let node2 = sim.add_node(false, &tun_config("10.0.0.5/32"));
+    sim.get_node(node1).device().set_offload(true);
+    {
+        let d = sim.get_node(node2).device();
+        d.set_offload(true);
+        d.set_inject(true);
+    }
+    let node3 = sim.add_node(false, &tun_config("10.0.0.7/32"));
+    sim.connect(node1, node2);
+    sim.connect(node1, node3);
+    sim.simulate_all_messages();
+    assert!(sim.is_connected(node1, node3));
+    assert!(sim.get_node(node1).gso_ready(&node2));
+    assert!(!sim.get_node(node1).gso_ready(&node3));
+
+    // Unclaimed destination -> broadcast: node2 capable, node3 legacy.
+    let (meta, frame) = tcp_gso_frame_to([10, 0, 0, 9], 2);
+    sim.put_gso_frame(node1, meta, frame.clone());
+    sim.simulate_all_messages();
+    // node2 receives the whole aggregate intact.
+    let (m, f) = sim.pop_outbound_frame(node2).expect("aggregate delivered");
+    assert_eq!(m.expect("TCPV4 metadata").gso_type, GSO_TCPV4);
+    assert_eq!(f, frame);
+    // node3 receives two correct segments (540 bytes each: 40 hdr + 500 payload).
+    for i in 0..2 {
+        let pkt = sim.pop_payload(node3).unwrap_or_else(|| panic!("segment {} delivered", i));
+        assert_eq!(pkt.len(), 540);
+        assert_eq!(pkt[0] >> 4, 4);
+        assert_eq!(&pkt[16..20], &[10, 0, 0, 9]);
+    }
+    assert_eq!(None, sim.pop_payload(node3));
 }
