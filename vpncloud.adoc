@@ -212,6 +212,17 @@ vpncloud - Peer-to-peer VPN
   Disable automatic port forward. If this option is not set, VpnCloud tries to
   detect a NAT router and automatically add a port forwarding to it.
 
+*--no-seccomp*::
+  Disable the Linux seccomp sandbox. By default the daemon installs a cBPF
+  syscall blacklist once all initialization is done (after socket bind, TUN
+  setup, daemonize and privilege drop): the process is marked
+  *no_new_privs* and dangerous syscalls such as module loading, mount,
+  ptrace, key management or io_uring kill the process. When hooks, device
+  scripts (*ifup*/*ifdown*) or beacon commands (*|cmd*) are configured,
+  *execve* stays allowed since spawned children inherit the filter;
+  otherwise exec is blocked too. If the filter breaks the daemon on an
+  exotic platform, this flag turns it off.
+
 *--hook <script>*::
   Call the given script on an event. If the script is in the format *event:script*,
   it will only be called for the specified event type, otherwise it will be called
@@ -394,6 +405,7 @@ detailed descriptions of the options.
 *claims*:: A list of local subnets to claim. See *--claim*
 *auto-claim*:: Whether to automatically claim the device ip. See *--no-auto-claim*
 *port_forwarding*:: Whether to activate port forwardig. See *--no-port-forwarding*
+*seccomp*:: Whether to install the seccomp syscall blacklist. See *--no-seccomp*
 *user*:: The name of a user to run the background process under. Same as *--user*
 *group*:: The name of a group to run the background process under. Same as *--group*
 *pid_file*:: The path of the pid file to create. Same as *--pid-file*

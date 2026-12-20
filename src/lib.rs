@@ -25,6 +25,7 @@ pub mod oldconfig;
 pub mod payload;
 pub mod poll;
 pub mod port_forwarding;
+pub mod seccomp;
 pub mod table;
 pub mod traffic;
 pub mod types;

@@ -41,6 +41,7 @@ pub struct Config {
     pub claims: Vec<String>,
     pub auto_claim: bool,
     pub port_forwarding: bool,
+    pub seccomp: bool,
     pub daemonize: bool,
     pub pid_file: Option<String>,
     pub stats_file: Option<String>,
@@ -79,6 +80,7 @@ impl Default for Config {
             claims: vec![],
             auto_claim: true,
             port_forwarding: true,
+            seccomp: true,
             daemonize: false,
             pid_file: None,
             stats_file: None,
@@ -167,6 +169,9 @@ impl Config {
         }
         if let Some(val) = file.port_forwarding {
             self.port_forwarding = val;
+        }
+        if let Some(val) = file.seccomp {
+            self.seccomp = val;
         }
         if let Some(val) = file.pid_file {
             self.pid_file = Some(val);
@@ -273,6 +278,9 @@ impl Config {
         if args.no_port_forwarding {
             self.port_forwarding = false;
         }
+        if args.no_seccomp {
+            self.seccomp = false;
+        }
         if args.daemon {
             self.daemonize = true;
         }
@@ -351,6 +359,7 @@ impl Config {
             peers: Some(self.peers.into_iter().map(PeerAddr::from_config_string).collect()),
             pid_file: self.pid_file,
             port_forwarding: Some(self.port_forwarding),
+            seccomp: Some(self.seccomp),
             stats_file: self.stats_file,
             statsd: Some(ConfigFileStatsd { server: self.statsd_server, prefix: self.statsd_prefix }),
             switch_timeout: Some(self.switch_timeout),
@@ -522,6 +531,10 @@ pub struct Args {
     /// Disable automatic port forwarding
     #[arg(long)]
     pub no_port_forwarding: bool,
+
+    /// Disable the seccomp syscall blacklist (Linux)
+    #[arg(long)]
+    pub no_seccomp: bool,
 
     /// Run the process in the background
     #[arg(long)]
@@ -699,6 +712,7 @@ pub struct ConfigFile {
     pub claims: Option<Vec<String>>,
     pub auto_claim: Option<bool>,
     pub port_forwarding: Option<bool>,
+    pub seccomp: Option<bool>,
     pub pid_file: Option<String>,
     pub stats_file: Option<String>,
     pub statsd: Option<ConfigFileStatsd>,
@@ -775,6 +789,7 @@ statsd:
             claims: Some(vec!["10.0.1.0/24".to_string()]),
             auto_claim: None,
             port_forwarding: Some(true),
+            seccomp: None,
             user: Some("nobody".to_string()),
             group: Some("nogroup".to_string()),
             pid_file: Some("/run/vpncloud.run".to_string()),
@@ -864,6 +879,7 @@ fn config_merge() {
         claims: Some(vec!["10.0.1.0/24".to_string()]),
         auto_claim: Some(true),
         port_forwarding: Some(true),
+        seccomp: None,
         user: Some("nobody".to_string()),
         group: Some("nogroup".to_string()),
         pid_file: Some("/run/vpncloud.run".to_string()),
@@ -957,6 +973,7 @@ fn config_merge() {
                 "another:3210".to_string()
             ],
             peer_timeout: 1801,
+            seccomp: true,
             keepalive: Some(850),
             switch_timeout: 301,
             beacon_store: Some("/run/vpncloud.beacon.out2".to_string()),

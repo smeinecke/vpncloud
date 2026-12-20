@@ -29,6 +29,7 @@ pub mod oldconfig;
 pub mod payload;
 pub mod poll;
 pub mod port_forwarding;
+pub mod seccomp;
 pub mod table;
 pub mod traffic;
 pub mod types;
@@ -200,8 +201,8 @@ fn run<P: Protocol, S: Socket>(config: Config, socket: S) {
     };
     let mut cloud =
         GenericCloud::<TunTapDevice, P, S, SystemTimeSource>::new(&config, socket, device, port_forwarding, stats_file);
-    for addr in config.peers {
-        let names = cloud::split_peer_group(&addr);
+    for addr in &config.peers {
+        let names = cloud::split_peer_group(addr);
         // Single peers are dialed immediately; priority groups are driven by
         // the reconnect loop from the first housekeep tick on so that an
         // in-flight startup handshake cannot delay rotation to fallbacks
@@ -210,7 +211,7 @@ fn run<P: Protocol, S: Socket>(config: Config, socket: S) {
                 try_fail!(cloud.connect(first as &str), "Failed to send message to {}: {}", &first);
             }
         }
-        cloud.add_reconnect_peer(addr);
+        cloud.add_reconnect_peer(addr.clone());
     }
     // Holds the locked pid file open for the daemon's lifetime
     let mut pid_file_guard = None;
@@ -240,6 +241,9 @@ fn run<P: Protocol, S: Socket>(config: Config, socket: S) {
             }
         }
     }
+    // Read before privdrop moves fields out of config; the filter is only
+    // installed once the event loop is reached
+    let seccomp_allow_exec = seccomp::needs_exec(&config);
     if config.user.is_some() || config.group.is_some() {
         info!("Dropping privileges");
         let mut pd = privdrop::PrivDrop::default();
@@ -259,6 +263,9 @@ fn run<P: Protocol, S: Socket>(config: Config, socket: S) {
     if let Some(notify) = daemon_notify {
         notify.notify();
     }
+    // Sandbox last: every init-time syscall path (bind, TUN setup, pid file,
+    // privdrop) is done and only the event loop remains
+    seccomp::apply(config.seccomp, seccomp_allow_exec);
     cloud.run();
     if let Some(script) = config.ifdown {
         run_script(&script, cloud.ifname());
